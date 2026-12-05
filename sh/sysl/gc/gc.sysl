@@ -101,6 +101,10 @@ type Roots = *extern(@lets_out *Heap) -> unit
 // `release_pages`.
 type Release = *extern(*u8, usize, *Heap) -> unit
 
+// What a heap asks for when it has no room: another block, of at least `least` bytes, handed over
+// with `add_block`. Answer whether one was added. See `grow_with`.
+type Grow = *extern(@lets_out *Heap, usize) -> bool
+
 // What the collector knows about one kind of object.
 //
 // **The hooks are here rather than in each object's header because three of the four are usually
@@ -109,26 +113,44 @@ type Release = *extern(*u8, usize, *Heap) -> unit
 // carries one pointer to the descriptor its kind shares, which is the arrangement every real virtual
 // machine arrives at and the reason a class pointer exists.
 //
-// `trace` is required. The other three are `null` where the kind does not need them, which is the
-// common case:
+// `trace` is required. The others default to `null`, which is the common case:
 //
-//     var plain = Kind(&trace_obj, null, null, null)
+//     var plain: gc.Kind = gc.Kind(&trace_obj)
 //
 // A `Kind` must outlive every object naming it and its address must not move, so module storage or a
 // static is what it is for.
 //
-// **The layout is public and frozen for 0.3.x: four pointer-sized hooks, in this order.** A client
-// may begin its own per-type descriptor with a `Kind` and carry whatever it likes after it -- a
-// variant tag, a field count, a name -- and hand `alloc` the address of that descriptor. `kind_of`
-// then answers the descriptor itself, and compiled code may load it straight from `p - KIND_BACK`.
+// **`drop` is how an object holding counted values gives them back.** A payload may hold any sysl
+// value -- a `&T`, a `&sync T`, a `string`, a `Buf`, a struct of them -- and the sweep that frees the
+// object runs `drop` after `finalize`, so the counted fields are released exactly when their owner
+// dies. A client writes `drop: &gc.drop_as[Holder]`, the drop glue of the payload's own type, rather
+// than releasing field by field. The tracer still follows only collected objects; a counted field is
+// never traced.
+//
+// **The layout is public: five pointer-sized hooks, in this order.** A client may begin its own
+// per-type descriptor with a `Kind` and carry whatever it likes after it -- a variant tag, a field
+// count, a name -- and hand `alloc` the address of that descriptor. `kind_of` then answers the
+// descriptor itself, and compiled code may load it straight from `p - KIND_BACK`.
 struct Kind
     trace: Tracer
-    finalize: Finalizer
-    weaken: Weaker
-    ephemeron: Ephemeron
+    finalize: Finalizer = null
+    weaken: Weaker = null
+    ephemeron: Ephemeron = null
+    drop: Finalizer = null
+
+// The drop glue of a payload of type `T`, as a hook: `drop: &gc.drop_as[Holder]`. It moves the value
+// out of the payload and lets it go, which releases every counted field it holds -- once, and leaves
+// the payload empty.
+//
+// **The payload must be all zero or a whole `T`.** That is what `alloc` (zeroed, then assigned
+// field by field) and `make` (moved in whole) both leave; an `alloc_raw` payload whose counted fields
+// were written as raw bytes is the caller's promise to the same effect.
+drop_as[T](p: *u8, h: *Heap)
+    val t: *T = ptr_cast(p)
+    val gone = slot_take(t)
 
 // How far before a payload its `*Kind` sits: two words, 16 bytes on a 64-bit target and 8 on a
-// 32-bit one. **Frozen for 0.3.x**, so that a client may read an object's kind with one load of its
+// 32-bit one. **Frozen**, so that a client may read an object's kind with one load of its
 // own -- the `kind_of` below, or inline in generated code.
 //
 // The word at `p - KIND_BACK + sizeof(usize)` is the collector's, and no client reads it. A client
@@ -218,7 +240,20 @@ private const SCAN: usize = 8
 // is answered by the compiler and costs nothing.
 private const USIZE_BITS: u32 = 8 * u32(sizeof(usize))
 
-// A heap over one contiguous block. Make it with `heap`; everything else here takes a pointer to it.
+// One block of a heap: the arena it tiles, how long that is, and how much of it has been handed out.
+// The block `heap` is made over is the heap's own `home`; every block `add_block` adds carries its
+// record in its own first bytes, linked from `home.next`, newest first.
+//
+// **Each block is an arena of its own**: its blocks tile it from `base` to `bump`, a free run never
+// spans two of them, and the walks -- the weak passes, the sweep, `dispose` -- walk each in turn. The
+// bins are shared: a free block of any of them serves a request of its class.
+private struct Region
+    base: *u8
+    cap: usize
+    bump: usize
+    next: *Region
+
+// A heap over one or more blocks. Make it with `heap`; everything else here takes a pointer to it.
 //
 // **The bins are storage of the heap rather than of the module, which is not a style choice.** A
 // module-level `var` is filled by an initializer before the program's own statements run, and a
@@ -226,10 +261,8 @@ private const USIZE_BITS: u32 = 8 * u32(sizeof(usize))
 // module scope would be refused by every board build that reached it. Here the caller holds the
 // heap, and the heap holds the bins.
 struct Heap
-    private base: *u8
-    private cap: usize
+    private home: Region
     private ctx: *u8
-    private bump: usize
     private bins: [NBINS]*Header
     private graylist: *Header
     private live: usize
@@ -296,6 +329,14 @@ struct Heap
     private release: Release
     private page: usize
     private released: usize
+
+    // The hook that adds a block when none has room, how many blocks the heap has (`home` among
+    // them), every block's arena length added up, and the longest one -- see `grow_with`. A request
+    // longer than `largest` cannot be served by any block, which is one compare before anything else.
+    private grow: Grow
+    private nblocks: usize
+    private total: usize
+    private largest: usize
 
 // How many marks a header's read waits behind its prefetch. `ring_at` is a `u4` so that it indexes the
 // ring with no bounds check and wraps on its own. Module-visible so that `mark_tests.sysl` can build
@@ -376,8 +417,8 @@ private[gc] block_bytes(p: *u8) -> usize = size_of(header_of(p))
 private[gc] block_marked(p: *u8) -> bool = header_of(p).word & MARKED != 0
 private[gc] block_free(p: *u8) -> bool = is_free(header_of(p))
 private[gc] block_length(size: usize) -> usize = align_up(size + sizeof(Header))
-private[gc] arena_room(h: *Heap) -> usize = h.cap
-private[gc] arena_base(h: *Heap) -> *u8 = h.base
+private[gc] arena_room(h: *Heap) -> usize = h.home.cap
+private[gc] arena_base(h: *Heap) -> *u8 = h.home.base
 private[gc] header_bytes() -> usize = sizeof(Header)
 
 // The smallest block that can hold a header, which is the smallest thing a split may leave behind.
@@ -541,76 +582,82 @@ private rebuild_free(h: *Heap)
     h.mask_lo = 0u64
     h.mask_hi = 0u64
 
-    var off: usize = 0
-    var start: usize = 0
-    var run: usize = 0
-    var seen: usize = 0
+    var r: *Region = &h.home
 
-    while off < h.bump
-        var o: *Header = ptr_cast(usize(h.base) + off)
-        val sz = size_of(o)
+    while r != null
+        var off: usize = 0
+        var start: usize = 0
+        var run: usize = 0
+        var seen: usize = 0
 
-        if is_free(o)
-            if run == 0 then start = off
-            run += sz
-            seen |= o.word
-        else
-            if run > 0
-                close_run(h, start, run, seen & RELEASED != 0)
-                run = 0
-                seen = 0
+        while off < r.bump
+            var o: *Header = ptr_cast(usize(r.base) + off)
+            val sz = size_of(o)
 
-        off += sz
+            if is_free(o)
+                if run == 0 then start = off
+                run += sz
+                seen |= o.word
+            else
+                if run > 0
+                    close_run(h, r, start, run, seen & RELEASED != 0)
+                    run = 0
+                    seen = 0
 
-    if run > 0 then close_last(h, start, run, seen & RELEASED != 0)
+            off += sz
+
+        if run > 0 then close_last(h, r, start, run, seen & RELEASED != 0)
+        r = r.next
 end rebuild_free
 
-// Make the run of `run` free bytes at offset `start` one free block. `held` says whether some block in
-// it is already released.
+// Make the run of `run` free bytes at offset `start` of block `r` one free block. `held` says whether
+// some block in it is already released.
 //
 // **With a release hook, a run long enough to be worth a system call gives its pages back here**, and
 // so does any run holding a block that already did, so that the flag below stays exact: every whole
 // page past the run's header is released once this returns. The header and its link are written after
 // the release, on the pages the release left alone.
-private close_run(h: *Heap, start: usize, run: usize, held: bool)
-    val o: *Header = ptr_cast(usize(h.base) + start)
+private close_run(h: *Heap, r: *Region, start: usize, run: usize, held: bool)
+    val o: *Header = ptr_cast(usize(r.base) + start)
 
     if h.release == null || !held && run < RELEASE_MIN
         push_free(h, o, run)
         return
 
-    give_back(h, start, run, held, page_up(h, usize(o) + sizeof(Header)), page_down(h, usize(o) + run))
+    give_back(h, r, start, run, held, page_up(h, usize(o) + sizeof(Header)), page_down(h, usize(o) + run))
     push_free(h, o, run)
     o.word |= RELEASED
 
-// The same for the run a walk ends on, which reaches `bump`.
+// The same for the run a walk of block `r` ends on, which reaches its `bump`.
 //
-// **With a release hook the arena shrinks back to where the run starts** and every whole page from
+// **With a release hook the block shrinks back to where the run starts** and every whole page from
 // there to `bump` is released, so the next allocation past the live data is the bump region's again.
-// That keeps one fact true for good: every whole page past `bump` is released or was never written.
-// A run too short to release is left as a free block, as without a hook, and `bump` stays put.
-private close_last(h: *Heap, start: usize, run: usize, held: bool)
+// That keeps one fact true for good: every whole page past a block's `bump` is released or was never
+// written. A block every object of which died is given back whole this way, all but the pages its
+// record and first header sit on. A run too short to release is left as a free block, as without a
+// hook, and `bump` stays put.
+private close_last(h: *Heap, r: *Region, start: usize, run: usize, held: bool)
     if h.release == null || !held && run < RELEASE_MIN
-        close_run(h, start, run, held)
+        close_run(h, r, start, run, held)
         return
 
-    val at = usize(h.base) + start
-    val end = page_down(h, usize(h.base) + h.cap)
+    val at = usize(r.base) + start
+    val end = page_down(h, usize(r.base) + r.cap)
     val top = page_up(h, at + run)
 
-    give_back(h, start, run, held, page_up(h, at), if top < end then top else end)
-    h.bump = start
+    give_back(h, r, start, run, held, page_up(h, at), if top < end then top else end)
+    r.bump = start
 
 // Hand the hook every whole page in `lo ..< hi`, which lies inside the run at `start`, except those
 // a released block in the run already gave back. Those come in address order and never overlap, so
 // what is left is at most one range before each and one after the last.
-private give_back(h: *Heap, start: usize, run: usize, held: bool, lo: usize, hi: usize)
+private give_back(h: *Heap, r: *Region, start: usize, run: usize, held: bool, lo: usize, hi: usize)
     var from = lo
 
     if held
         var off = start
         while off < start + run
-            val o: *Header = ptr_cast(usize(h.base) + off)
+            val o: *Header = ptr_cast(usize(r.base) + off)
             val w = o.word
             val sz = w & ~FLAGS
 
@@ -671,11 +718,88 @@ private header_of(p: *u8) -> *Header = ptr_cast(usize(p) - sizeof(Header))
 //
 // Making a heap is constant work and touches no byte of `base`, however large `cap` is.
 heap(base: *u8, cap: usize, ctx: *u8) -> Heap
-    val lead = (GRAIN - (usize(base) + sizeof(Header)) % GRAIN) % GRAIN
+    val lead = lead_of(usize(base))
+    val room = room_of(cap, lead)
+    Heap(Region(&base[lead], room, 0, null), ctx, [null; NBINS], null, 0, 0, 0, 0u64, 0u64, 0, 0, 0, 0, 0, chunk_length(room), 0, 0, [null; RING], null, 0, 0, null, 1, room, room)
+
+// How far into a block at address `a` its first header goes, so that the payload after it lands on
+// a 16-byte boundary: less than a grain.
+private lead_of(a: usize) -> usize = (GRAIN - (a + sizeof(Header)) % GRAIN) % GRAIN
+
+// What is left of `cap` bytes once `lead` are given up, cut to what a request can be measured against
+// without wrapping: a header and a grain's rounding short of the whole `usize` range.
+private room_of(cap: usize, lead: usize) -> usize
     val most = ~0usize - sizeof(Header) - (GRAIN - 1)
     val left = if cap > lead then cap - lead else 0
-    val room = if left > most then most else left
-    Heap(&base[lead], room, ctx, 0, [null; NBINS], null, 0, 0, 0, 0u64, 0u64, 0, 0, 0, 0, 0, chunk_length(room), 0, 0, [null; RING], null, 0, 0)
+    if left > most then most else left
+
+// Give the heap another block: `cap` bytes at `base`, under the same terms as the block `heap` was made
+// over -- it must outlive the heap, and nothing else may touch it. **Answers `false`, and changes
+// nothing, when the block is too short to hold its record and one smallest object**
+// (`block_overhead()` plus 32 bytes on a 64-bit target).
+//
+// The block's first bytes hold its record (where it is, how long, how much is handed out), so unlike
+// `heap` this writes into the storage it is given. Objects in it are objects like any other: `mark`,
+// the sweep, the weak passes and `dispose` cover every block, and an object may point into any block.
+//
+// Called from a `Grow` hook, or by a client ahead of need. Under the client's lock where several threads
+// allocate, as `alloc` is.
+add_block(h: *Heap, base: *u8, cap: usize) -> bool
+    val at = align_up(usize(base))
+    val pre = at - usize(base) + sizeof(Region)
+
+    if cap <= pre then return false
+
+    val lead = lead_of(at + sizeof(Region))
+    val room = room_of(cap - pre, lead)
+
+    if room < min_block() then return false
+
+    var r: *Region = ptr_cast(at)
+    val arena: *u8 = ptr_cast(at + sizeof(Region) + lead)
+
+    r.base = arena
+    r.cap = room
+    r.bump = 0
+    r.next = h.home.next
+    h.home.next = r
+    h.nblocks += 1
+    h.total += room
+
+    if room > h.largest then h.largest = room
+
+    true
+end add_block
+
+// The most a block can spend before its arena starts: its record, aligned, and the lead that puts the
+// first payload on a 16-byte boundary. A block `add_block` is handed holds an object of `size` payload
+// bytes when it is at least `block_overhead() + block_length(size)` long -- which is the `least` a
+// `Grow` hook is asked for.
+block_overhead() -> usize = (GRAIN - 1) + sizeof(Region) + (GRAIN - 1)
+
+// Give this heap a hook to ask for another block when an allocation or a `claim` finds no room in any
+// block it has; `null` takes it away. **A heap with no hook behaves exactly as it always did**: one
+// block, and `null` when it is full.
+//
+// The hook is handed the heap and `least`, the fewest bytes a block must have to serve the request
+// that ran out, and answers whether it called `add_block`. It may hand over more than `least` -- a
+// client usually grows by a factor of what it has -- and it may answer `false` to refuse, which
+// makes the allocation answer `null` as it would have with no hook. A board hands out blocks of a
+// static pool; a hosted client `malloc`s them and frees them after `dispose`.
+//
+// **The hook runs inside `alloc`, `alloc_raw`, `make` and `claim`**, so it runs under whatever lock the
+// client holds for those, and it must not collect: allocation never collects (see `alloc`). A client
+// that schedules collections by `live_size` -- the README's pattern -- is unaffected by growth; one that
+// collected only when `alloc` answered `null` should refuse from the hook until it has collected, or it
+// will grow for ever.
+grow_with(h: *Heap, hook: Grow)
+    h.grow = hook
+
+// How many blocks this heap has, the one it was made over included.
+blocks(h: *Heap) -> usize = h.nblocks
+
+// Every block's arena length added up: what the heap could hold if nothing were wasted.
+capacity(h: *Heap) -> usize = h.total
 
 // How long a chunk is in an arena of `room` bytes: a sixty-fourth of it, held between 32 and 256
 // kilobytes and cut to whole grains -- and never more than the arena itself, so a small heap asks for
@@ -710,9 +834,10 @@ kind_of(p: *u8) -> *Kind
 // **The payload is zeroed, which is what makes a reference-counted member safe to store.** See
 // `zero` above for why raw bytes are not merely untidy here but actively unsafe.
 //
-// **The result is `null` when the heap is full**, and a caller that ignores that will write through
-// it. There is no growing: the block handed to `heap` is all there is, which is the property that
-// makes the collector usable where there is no allocator to grow with.
+// **The result is `null` when the heap is full** and its `Grow` hook, if it has one, gave it no block
+// to serve the request, and a caller that ignores that will write through it. With no hook the block
+// handed to `heap` is all there is, which is what makes the collector usable where there is no
+// allocator to grow with -- and a board that has a pool to grow from grows from that.
 //
 // **Allocation never collects.** It cannot: an object reached only from a sysl local is invisible to
 // a mark phase that traces the client's roots, so a collection triggered from inside an allocation
@@ -747,20 +872,50 @@ alloc(h: *Heap, size: usize, kind: *Kind) -> *u8 = take(h, size, kind, true)
 // allocation costs, so the ceiling is high and the applicability is narrow.
 alloc_raw(h: *Heap, size: usize, kind: *Kind) -> *u8 = take(h, size, kind, false)
 
-// The body both entry points share. `clear` is a constant at each of the two call sites, so the
-// branch in `hand_out` is folded away rather than tested per allocation.
+// An object of `kind` holding `v`, moved in whole: `alloc_raw` and a store that releases nothing,
+// since the bytes it lands on hold no value. **This is the way to construct an object holding counted
+// values without writing it twice**, and it leaves the payload a whole `T`, which is what `drop_as[T]`
+// gives back. `null` when the heap is full, and then `v` is let go of here.
+//
+// The payload is 16-byte aligned, so a `T` aligned to more than that is refused (a trap).
+make[T](h: *Heap, kind: *Kind, v: T) -> *T
+    if alignof(T) > GRAIN then trap()
+
+    val p: *T = ptr_cast(take(h, sizeof(T), kind, false))
+
+    if p == null then return null
+
+    slot_put(p, v)
+    p
+end make
+
+// The body every entry point shares. `clear` is a constant at each call site, so the branch in
+// `hand_out` is folded away rather than tested per allocation. A request no block has room for asks
+// the `Grow` hook for one and is tried once more.
 private take(h: *Heap, size: usize, kind: *Kind, clear: bool) -> *u8
+    val p = take_once(h, size, kind, clear)
+
+    if p != null || h.grow == null then return p
+
+    // Too large for a header to be added without wrapping: no block could ever hold it.
+    if size > ~0usize - sizeof(Header) - (GRAIN - 1) - block_overhead() then return null
+
+    if !h.grow(h, block_overhead() + align_up(size + sizeof(Header))) then return null
+
+    take_once(h, size, kind, clear)
+
+private take_once(h: *Heap, size: usize, kind: *Kind, clear: bool) -> *u8
     // **A request is validated before anything is touched.** `size + header` and its rounding up to
     // a grain both wrap for a size near the top of the `usize` range, and a wrapped value is a small
     // block that would be handed out against a huge length. A size too large to round is refused
     // here, and so is a block longer than the whole arena, which no free list could hold either.
     //
-    // **One compare does both jobs.** `heap` keeps `cap` at or below `~0usize` less a header and a
-    // grain's rounding, so a size not above `cap` cannot wrap when the header is added and the sum
-    // rounded up, on a word of any width. A request
-    // the rounding pushes past `cap` is refused later without a test of its own: every free block is
-    // at most `cap` long, so none is big enough, and the bump check below fails for it.
-    if size > h.cap then return null
+    // **One compare does both jobs.** `heap` and `add_block` keep every block's `cap` at or below
+    // `~0usize` less a header and a grain's rounding, so a size not above the longest cannot wrap when
+    // the header is added and the sum rounded up, on a word of any width. A request the rounding
+    // pushes past every `cap` is refused later without a test of its own: every free block is at most
+    // its block's `cap` long, so none is big enough, and the bump checks below fail for it.
+    if size > h.largest then return null
 
     // A kind with no tracer would be called at the next collection; under `checks` it stops here,
     // at the allocation that named it, instead.
@@ -792,28 +947,34 @@ private take(h: *Heap, size: usize, kind: *Kind, clear: bool) -> *u8
         split(h, f, need)
         return hand_out(h, f, kind, size, clear)
 
-    if need <= h.cap - h.bump
-        var o: *Header = ptr_cast(usize(h.base) + h.bump)
+    // The part never handed out: the home block's first, then each added one, newest first.
+    var r: *Region = &h.home
 
-        h.bump += need
-        o.word = need
-        return hand_out(h, o, kind, size, clear)
+    while r != null
+        if need <= r.cap - r.bump
+            var o: *Header = ptr_cast(usize(r.base) + r.bump)
+
+            r.bump += need
+            o.word = need
+            return hand_out(h, o, kind, size, clear)
+
+        r = r.next
 
     // **The bounded search is not good enough to answer `null` on**, because a large class holds a
     // range of sizes and a block that fits may lie further down it than the scan reached. There is
     // nothing left to be quick for, so the rest of that class is walked before the heap is declared
     // full. A small class needs no second look: it is exact, and the classes above it were all
     // checked at their heads.
-    // `cap` is "as many as there are": a block is at least a header long, so no bin can hold as many
+    // `total` is "as many as there are": a block is at least a header long, so no bin can hold as many
     // blocks as the heap has bytes. Written as a maximum-valued constant instead, this would not fit
     // the `usize` of a 32-bit target -- which is where this package is meant to run.
-    f = take_from_bin(h, want, need, h.cap)
+    f = take_from_bin(h, want, need, h.total)
 
     if f == null then return null
 
     split(h, f, need)
     hand_out(h, f, kind, size, clear)
-end take
+end take_once
 
 // -- Chunks: allocation with no lock ---------------------------------------------------------------
 //
@@ -934,19 +1095,38 @@ claim(h: *Heap, c: *Chunk, size: usize) -> bool
         open_chunk(h, c, f)
         return true
 
-    // The part of the arena never handed out, cut to whole grains: `cap` need not be one.
-    val room = (h.cap - h.bump) & ~FLAGS
+    if carve_chunk(h, c, fit, want) then return true
 
-    if room < fit then return false
+    // **Then another block, where the heap has a `Grow` hook**: asked for a whole chunk, and served
+    // from it as from any block.
+    if h.grow == null then return false
+    if !h.grow(h, block_overhead() + want) then return false
 
-    var o: *Header = ptr_cast(usize(h.base) + h.bump)
-    val len = if room < want then room else want
-
-    h.bump += len
-    o.word = len
-    open_chunk(h, c, o)
-    true
+    carve_chunk(h, c, fit, want)
 end claim
+
+// Make `c` a chunk of up to `want` bytes, at least `fit`, out of the part of some block never handed
+// out -- the home block's first, then each added one, newest first. `false` where none has `fit`.
+private carve_chunk(h: *Heap, c: *Chunk, fit: usize, want: usize) -> bool
+    var r: *Region = &h.home
+
+    while r != null
+        // Cut to whole grains: `cap` need not be one.
+        val room = (r.cap - r.bump) & ~FLAGS
+
+        if room >= fit
+            var o: *Header = ptr_cast(usize(r.base) + r.bump)
+            val len = if room < want then room else want
+
+            r.bump += len
+            o.word = len
+            open_chunk(h, c, o)
+            return true
+
+        r = r.next
+
+    false
+end carve_chunk
 
 // The highest class with a block on it, or `NBINS` if every bin is empty.
 private[gc] last_bin(h: *Heap) -> usize
@@ -964,7 +1144,7 @@ private take_longest(h: *Heap, need: usize) -> *Header
 
     if j == NBINS || j < own then return null
 
-    if j == own then return take_from_bin(h, j, need, h.cap)
+    if j == own then return take_from_bin(h, j, need, h.total)
 
     val f = h.bins[j]
 
@@ -1111,8 +1291,24 @@ private[gc] chunk_room(c: *Chunk) -> usize = c.limit - c.top
 // payloads of this heap's objects lie in `[base + header, base + bump]` -- the far end included, for a
 // zero-byte object at the top -- so their headers lie in `[base, base + bump)`. A pointer into the
 // arena that is not a payload (an interior pointer) passes the test and is not a legal argument.
+//
+// **The home block is asked inline and the added ones only past it**, so a heap of one block pays
+// exactly what it did before blocks could be added. A pointer outside the home block then costs one
+// such compare per added block, newest first -- which is why a client that grows should grow by a
+// factor rather than by a constant: the count of blocks stays a logarithm of the heap.
 @inline
-private outside(h: *Heap, o: *Header) -> bool = usize(o) -% usize(h.base) >= h.bump
+private outside(h: *Heap, o: *Header) -> bool
+    if usize(o) -% usize(h.home.base) < h.home.bump then return false
+    h.home.next == null || outside_added(h, o)
+
+private outside_added(h: *Heap, o: *Header) -> bool
+    var r = h.home.next
+
+    while r != null
+        if usize(o) -% usize(r.base) < r.bump then return false
+        r = r.next
+
+    true
 
 // Grey one object. A tracer may pass anything it holds without checking first: an object already
 // seen is ignored, and so is any pointer that is not into this heap's arena -- `null`, and a client's
@@ -1220,25 +1416,37 @@ private check_object(h: *Heap, p: *u8)
 // exactly, no two free blocks are neighbours, every free block is on the bin for its size, every bin
 // holds only free blocks of its class, and the class mask says which bins have one.
 private check_heap(h: *Heap)
-    var off: usize = 0
     var free_blocks: usize = 0
-    var last_free = false
+    var r: *Region = &h.home
+    var regions: usize = 0
+    var total: usize = 0
 
-    while off < h.bump
-        val o: *Header = ptr_cast(usize(h.base) + off)
+    while r != null
+        var off: usize = 0
+        var last_free = false
 
-        val sz = size_of(o)
+        if r.bump > r.cap then trap()
 
-        if sz < min_block() || sz > h.bump - off then trap()
-        if o.word & FLAGS & ~(FREE | RELEASED) != 0 then trap()
-        if o.word & (FREE | RELEASED) == RELEASED then trap()
-        if is_free(o)
-            if last_free then trap()
-            free_blocks += 1
-        last_free = is_free(o)
-        off += sz
+        while off < r.bump
+            val o: *Header = ptr_cast(usize(r.base) + off)
+            val sz = size_of(o)
 
-    if off != h.bump then trap()
+            if sz < min_block() || sz > r.bump - off then trap()
+            if o.word & FLAGS & ~(FREE | RELEASED) != 0 then trap()
+            if o.word & (FREE | RELEASED) == RELEASED then trap()
+            if is_free(o)
+                if last_free then trap()
+                free_blocks += 1
+            last_free = is_free(o)
+            off += sz
+
+        if off != r.bump then trap()
+
+        regions += 1
+        total += r.cap
+        r = r.next
+
+    if regions != h.nblocks || total != h.total then trap()
 
     var binned: usize = 0
 
@@ -1291,27 +1499,33 @@ collect(h: *Heap, roots: Roots)
     while changed
         changed = false
         h.weak_walks += 1
-        var off: usize = 0
-        while off < h.bump
-            var e: *Header = ptr_cast(usize(h.base) + off)
-            val w = e.word
-            if w & (MARKED | FREE) == MARKED && e.kind.ephemeron != null
-                if e.kind.ephemeron(payload_of(e), h)
-                    changed = true
-            off += w & ~FLAGS
+        var r: *Region = &h.home
+        while r != null
+            var off: usize = 0
+            while off < r.bump
+                var e: *Header = ptr_cast(usize(r.base) + off)
+                val w = e.word
+                if w & (MARKED | FREE) == MARKED && e.kind.ephemeron != null
+                    if e.kind.ephemeron(payload_of(e), h)
+                        changed = true
+                off += w & ~FLAGS
+            r = r.next
         // Drained whatever the pass answered: a hook that marks a value already marked rightly
         // answers `false`, and that mark still waits in the ring, which must be empty by the sweep.
         drain(h)
 
     if h.weakeners > 0
         h.weak_walks += 1
-        var off: usize = 0
-        while off < h.bump
-            var o: *Header = ptr_cast(usize(h.base) + off)
-            val w = o.word
-            if w & (MARKED | FREE) == MARKED && o.kind.weaken != null
-                o.kind.weaken(payload_of(o), h)
-            off += w & ~FLAGS
+        var r: *Region = &h.home
+        while r != null
+            var off: usize = 0
+            while off < r.bump
+                var o: *Header = ptr_cast(usize(r.base) + off)
+                val w = o.word
+                if w & (MARKED | FREE) == MARKED && o.kind.weaken != null
+                    o.kind.weaken(payload_of(o), h)
+                off += w & ~FLAGS
+            r = r.next
 
     sweep(h)
 end collect
@@ -1331,39 +1545,45 @@ private sweep(h: *Heap)
     h.mask_hi = 0u64
 
     val counted = h.weakeners > 0 || h.ephemerals > 0
-    var off: usize = 0
-    var start: usize = 0
-    var run: usize = 0
-    var seen: usize = 0
+    var r: *Region = &h.home
 
-    while off < h.bump
-        var o: *Header = ptr_cast(usize(h.base) + off)
-        val w = o.word
-        val sz = w & ~FLAGS
+    while r != null
+        var off: usize = 0
+        var start: usize = 0
+        var run: usize = 0
+        var seen: usize = 0
 
-        if w & (MARKED | FREE) == MARKED
-            o.word = sz
-            if run > 0
-                close_run(h, start, run, seen & RELEASED != 0)
-                run = 0
-                seen = 0
-        else
-            seen |= w
-            if w & FREE == 0
-                val k = o.kind
-                if k.finalize != null then k.finalize(payload_of(o), h)
-                if counted
-                    if k.weaken != null then h.weakeners -= 1
-                    if k.ephemeron != null then h.ephemerals -= 1
-                o.word = sz | FREE
-                h.live -= 1
-                h.live_bytes -= sz
-            if run == 0 then start = off
-            run += sz
+        while off < r.bump
+            var o: *Header = ptr_cast(usize(r.base) + off)
+            val w = o.word
+            val sz = w & ~FLAGS
 
-        off += sz
+            if w & (MARKED | FREE) == MARKED
+                o.word = sz
+                if run > 0
+                    close_run(h, r, start, run, seen & RELEASED != 0)
+                    run = 0
+                    seen = 0
+            else
+                seen |= w
+                if w & FREE == 0
+                    val k = o.kind
+                    if k.finalize != null then k.finalize(payload_of(o), h)
+                    if k.drop != null then k.drop(payload_of(o), h)
+                    if counted
+                        if k.weaken != null then h.weakeners -= 1
+                        if k.ephemeron != null then h.ephemerals -= 1
+                    o.word = sz | FREE
+                    h.live -= 1
+                    h.live_bytes -= sz
+                if run == 0 then start = off
+                run += sz
 
-    if run > 0 then close_last(h, start, run, seen & RELEASED != 0)
+            off += sz
+
+        if run > 0 then close_last(h, r, start, run, seen & RELEASED != 0)
+        r = r.next
+
     if option_checks then check_heap(h)
 end sweep
 
@@ -1376,15 +1596,20 @@ end sweep
 dispose(h: *Heap)
     if h.chunks != 0 then trap()
 
-    var off: usize = 0
-    while off < h.bump
-        var p: *Header = ptr_cast(usize(h.base) + off)
-        val sz = size_of(p)
-        if !is_free(p)
-            if p.kind.finalize != null
-                p.kind.finalize(payload_of(p), h)
-            p.word = sz | FREE
-        off += sz
+    var r: *Region = &h.home
+    while r != null
+        var off: usize = 0
+        while off < r.bump
+            var p: *Header = ptr_cast(usize(r.base) + off)
+            val sz = size_of(p)
+            if !is_free(p)
+                if p.kind.finalize != null
+                    p.kind.finalize(payload_of(p), h)
+                if p.kind.drop != null
+                    p.kind.drop(payload_of(p), h)
+                p.word = sz | FREE
+            off += sz
+        r = r.next
     h.graylist = null
     for i in 0..<RING
         h.ring[i] = null
@@ -1427,13 +1652,21 @@ trace_calls(h: *Heap) -> usize = h.traced
 // loop.
 live_size(h: *Heap) -> usize = h.live_bytes
 
-// How much of the block has been handed out since it was last given back. With no release hook it
-// never falls: a sweep returns storage to the free list rather than to the block, so this is the
-// high-water mark and not the live total. With one, a sweep that frees a long enough run at the top of
-// the arena lowers it to where that run starts -- see `release_pages`.
+// How much of every block has been handed out since it was last given back, added up. With no release
+// hook it never falls: a sweep returns storage to the free list rather than to the block, so this is
+// the high-water mark and not the live total. With one, a sweep that frees a long enough run at the
+// top of a block lowers that block's share to where the run starts -- see `release_pages`.
 //
 // **It is a diagnostic, not a scheduling input** -- see `live_size` for the one to threshold on.
-used(h: *Heap) -> usize = h.bump
+used(h: *Heap) -> usize
+    var n: usize = 0
+    var r: *Region = &h.home
+
+    while r != null
+        n += r.bump
+        r = r.next
+
+    n
 
 // How long a free run must be before a sweep hands its pages to the release hook: 64 KiB. A shorter
 // run is left alone, since a system call and the page faults that refill it cost more than its pages

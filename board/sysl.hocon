@@ -1,0 +1,14 @@
+// The bare-metal check for this package: from here,
+//
+//     sysl build-c . --lib .. --target thumb-freestanding-softfp
+//
+// builds an archive for a Cortex-M with no operating system and no allocator, of a heap that grows
+// into pieces of a static pool and holds objects made with `make` and given back with `drop_as`. A
+// module `val` or `var` of the package that did not fold, or anything reaching for an operating
+// system, refuses it. Not part of the package: a consumer of `gc` never fetches it as a module.
+
+package {
+  name    = "gcboard"
+  version = "0.0.0"
+  sysl    = "0.15.0"
+}

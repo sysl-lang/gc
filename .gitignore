@@ -1,2 +1,5 @@
 target/
+board/gcboard.a
+board/gcboard.a.h
+board/a.out.ll
 .DS_Store

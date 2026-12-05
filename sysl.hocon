@@ -8,7 +8,7 @@
 // This is the block a *consumer* writes to reach this package:
 //
 //     dependencies {
-//       gc { git = "github.com/sysl-lang/gc", version = "0.4.1" }
+//       gc { git = "github.com/sysl-lang/gc", version = "0.5.0" }
 //     }
 //
 // The coordinate names the package, `gc`; the module a program imports is `sh.sysl.gc`. The module
@@ -17,8 +17,8 @@
 
 package {
   name    = "gc"
-  version = "0.4.1"
-  sysl    = "0.10.0"
+  version = "0.5.0"
+  sysl    = "0.15.0"
 }
 
 // **`requires {}` is exact, and it is the whole reason to write this rather than bind one.**
@@ -49,7 +49,7 @@ requires {
 // is `if option_checks then ...` over a constant, so at `false` -- the default -- the guarded code is
 // not compiled at all. A consumer turns it on for a debugging build:
 //
-//     gc { git = "github.com/sysl-lang/gc", version = "0.4.1", options = { checks = true } }
+//     gc { git = "github.com/sysl-lang/gc", version = "0.5.0", options = { checks = true } }
 //
 // and this package's own suite runs both ways: `sysl test .` and `sysl test . --option checks=true`.
 options {

@@ -1,0 +1,72 @@
+module ring
+
+import sh.sysl.gc
+import sysl.raw.ptr_cast
+import sysl.buf.{Buf, buf}
+
+// A ring of collected objects spread over many blocks, each holding a counted reference, a string
+// made at run time and a buffer of its own. The ring is kept through one collection, then dropped;
+// every counted value must be let go of by the sweep that frees its owner, which is what
+// `SYSL_COUNT_ALLOCS=1` checks at exit.
+
+struct Leaf
+    n: int
+
+impl Drop for Leaf
+    drop(self)
+        if self.n < 0 then print("a leaf with a negative id")
+
+struct Holder
+    leaf: &Leaf
+    name: string
+    items: Buf[int]
+    next: *u8
+
+trace_holder(p: *u8, h: *gc.Heap)
+    val o: *Holder = ptr_cast(p)
+    gc.mark(h, o.next)
+
+var with_drop: gc.Kind = gc.Kind(&trace_holder, drop = &gc.drop_as[Holder])
+var without_drop: gc.Kind = gc.Kind(&trace_holder)
+
+var root: *u8 = null
+
+roots(h: *gc.Heap)
+    gc.mark(h, root)
+
+// The blocks the heap grows into: pieces of one pool, at least 8 KiB each.
+var pool: []u8 = []
+var pool_at: usize = 0
+
+grow(h: *gc.Heap, least: usize) -> bool
+    val n = if least > 8192 then least else 8192
+    if pool_at + n > pool.len then return false
+    val ok = gc.add_block(h, &pool[pool_at], n)
+    pool_at += n
+    ok
+
+run(dropping: bool)
+    pool = [0u8; 1048576]
+    var home: []u8 = [0u8; 4096]
+    var h = gc.heap(&home[0], 4096, null)
+    gc.grow_with(&h, &grow)
+
+    val kind = if dropping then &with_drop else &without_drop
+    val first = gc.make(&h, kind, Holder(Leaf(0), f"leaf ${0}, longer than a word", buf(), null))
+    var prev = first
+    for i in 1..<2000
+        val o = gc.make(&h, kind, Holder(Leaf(i), f"leaf ${i}, longer than a word", buf(), ptr_cast(prev)))
+        o.items.push(i)
+        prev = o
+    first.next = ptr_cast(prev)
+
+    root = ptr_cast(first)
+    gc.collect(&h, &roots)
+    print("blocks", gc.blocks(&h), "live", gc.live(&h))
+
+    root = null
+    gc.collect(&h, &roots)
+    print("live", gc.live(&h))
+
+    gc.dispose(&h)
+    pool = []

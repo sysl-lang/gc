@@ -1,0 +1,4 @@
+import ring
+import sysl.env
+
+ring.run(env.get("NO_DROP") == None)

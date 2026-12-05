@@ -1,0 +1,46 @@
+module cells
+
+import sh.sysl.gc
+import sysl.raw.ptr_cast
+
+// A heap of 4 KiB in module storage that grows into 8 KiB pieces of a static pool, as a board's
+// would: no allocator, no operating system, only arrays the linker places.
+
+struct Cell
+    n: int
+    next: *u8
+
+trace_cell(p: *u8, h: *gc.Heap)
+    val c: *Cell = ptr_cast(p)
+    gc.mark(h, c.next)
+
+var cell_kind: gc.Kind = gc.Kind(&trace_cell, drop = &gc.drop_as[Cell])
+
+var home: [4096]u8 = [0u8; 4096]
+var pool: [65536]u8 = [0u8; 65536]
+var pool_at: usize = 0
+var root: *u8 = null
+
+grow(h: *gc.Heap, least: usize) -> bool
+    val n = if least > 8192 then least else 8192
+    if pool_at + n > 65536 then return false
+    val ok = gc.add_block(h, &pool[pool_at], n)
+    pool_at += n
+    ok
+
+roots(h: *gc.Heap)
+    gc.mark(h, root)
+
+// Builds a list longer than the home block holds, collects, and answers how many blocks it took.
+@export("main")
+entry() -> i32
+    var h = gc.heap(&home[0], 4096, null)
+    gc.grow_with(&h, &grow)
+    var prev: *Cell = null
+    for i in 0..<500
+        val c = gc.make(&h, &cell_kind, Cell(i, ptr_cast(prev)))
+        if c == null then return -1
+        prev = c
+    root = ptr_cast(prev)
+    gc.collect(&h, &roots)
+    i32(gc.blocks(&h))

@@ -1,0 +1,636 @@
+module sh.sysl.gc
+@tests
+
+import sysl.raw.ptr_cast
+import sysl.buf.{Buf, buf}
+import sysl.testing.skip
+
+// What a heap of several blocks and an object holding counted values promise, run by `sysl test .`.
+//
+// The blocks come from one pool the test controls, handed out by a `Grow` hook the way a hosted client
+// hands out `malloc`s and a board the pieces of a static array. Every assertion is about which objects
+// survive and which counted values are let go of, and when.
+
+// -- A pool to grow from ---------------------------------------------------------------------------
+
+private var pool: []u8 = []
+private var pool_at: usize = 0
+
+// How long the next block is, at least: what the hook was asked for if that is more.
+private var block_len: usize = 4096
+
+// How many times the hook ran, and whether it may hand anything out.
+private var grows: usize = 0
+private var refuse: bool = false
+
+private grow_from_pool(h: *Heap, least: usize) -> bool
+    grows += 1
+    if refuse then return false
+    val n = if least > block_len then least else block_len
+    if pool_at + n > pool.len then return false
+    val ok = add_block(h, &pool[pool_at], n)
+    pool_at += n
+    ok
+
+private reset_pool(bytes: usize, first: usize)
+    pool = [0u8; bytes]
+    pool_at = 0
+    block_len = first
+    grows = 0
+    refuse = false
+
+// -- Objects ---------------------------------------------------------------------------------------
+
+private struct Link
+    id: int
+    next: *u8
+    other: *u8
+
+private trace_link(p: *u8, h: *Heap)
+    val o: *Link = ptr_cast(p)
+    mark(h, o.next)
+    mark(h, o.other)
+
+private const IDS: usize = 4096
+private var died: [IDS]int = [0; IDS]
+
+private record_death(p: *u8, h: *Heap)
+    val o: *Link = ptr_cast(p)
+    died[usize(o.id)] += 1
+
+private clear_died()
+    for i in 0..<IDS
+        died[i] = 0
+
+private var link_kind: Kind = Kind(&trace_link, &record_death)
+
+private new_link(h: *Heap, id: int) -> *Link
+    val p = alloc(h, sizeof(Link), &link_kind)
+    assert(p != null, "the heap grows to hold what the test makes")
+    var o: *Link = ptr_cast(p)
+    o.id = id
+    o
+
+private var root: *u8 = null
+private var root2: *u8 = null
+
+private roots(h: *Heap)
+    mark(h, root)
+    mark(h, root2)
+
+private no_roots(h: *Heap)
+    return
+
+// Whether `p` lies in the home block's arena, which is what tells an object in an added block apart.
+private in_home(h: *Heap, p: *u8) -> bool
+    usize(p) >= usize(arena_base(h)) && usize(p) < usize(arena_base(h)) + arena_room(h)
+
+// -- Growth ----------------------------------------------------------------------------------------
+
+@test("a heap with a grow hook spreads a long chain over many blocks, and every link survives")
+grow_spreads_over_many_blocks()
+    reset_pool(4194304, 4096)
+    clear_died()
+    var home: []u8 = [0u8;4096]
+    var h = heap(&home[0], 4096, null)
+    grow_with(&h, &grow_from_pool)
+
+    val n = 3000
+    val head = new_link(&h, 0)
+    var tail = head
+    for i in 1..<n
+        val l = new_link(&h, i)
+        tail.next = ptr_cast(l)
+        tail = l
+
+    assert(blocks(&h) > 10, "a 4 KiB home and 4 KiB blocks: thirty-odd blocks")
+    assert_eq(blocks(&h), grows + 1, "one block per time the hook ran, and the home block")
+    assert(!in_home(&h, ptr_cast(tail)), "the last link is in an added block")
+    assert(in_home(&h, ptr_cast(head)), "the first is in the home block")
+
+    root = ptr_cast(head)
+    root2 = null
+    val before = trace_calls(&h)
+    collect(&h, &roots)
+    assert_eq(live(&h), usize(n), "a chain crossing blocks keeps every link")
+    assert_eq(trace_calls(&h) - before, usize(n), "each traced once")
+    for i in 0..<n
+        assert_eq(died[i], 0)
+
+    root = null
+    collect(&h, &no_roots)
+    assert_eq(live(&h), 0)
+    for i in 0..<n
+        assert_eq(died[i], 1, "every link in every block is finalized once")
+    assert_eq(live_size(&h), 0)
+end grow_spreads_over_many_blocks
+
+@test("objects point across blocks both ways, and a cycle across blocks is collected")
+grow_cross_block_cycle()
+    reset_pool(1048576, 4096)
+    clear_died()
+    var home: []u8 = [0u8;2048]
+    var h = heap(&home[0], 2048, null)
+    grow_with(&h, &grow_from_pool)
+
+    val first = new_link(&h, 1)
+    var last = first
+    for i in 2..<200
+        last = new_link(&h, i)
+    assert(in_home(&h, ptr_cast(first)) && !in_home(&h, ptr_cast(last)), "the two ends lie in different blocks")
+
+    // A cycle home -> added -> home, reachable from nothing; and a pair kept by a root in the added block.
+    first.other = ptr_cast(last)
+    last.other = ptr_cast(first)
+    val keep = new_link(&h, 300)
+
+    root = ptr_cast(keep)
+    root2 = null
+    collect(&h, &roots)
+    assert_eq(live(&h), 1, "the cross-block cycle goes, the root stays")
+    assert_eq(died[1], 1)
+    assert_eq(died[199], 1)
+    assert_eq(died[300], 0)
+end grow_cross_block_cycle
+
+@test("a request longer than the home block is served from a block grown for it")
+grow_for_one_large_object()
+    reset_pool(1048576, 64)
+    var home: []u8 = [0u8;1024]
+    var h = heap(&home[0], 1024, null)
+
+    assert(alloc(&h, 20000, &link_kind) == null, "with no hook, refused")
+    assert_eq(blocks(&h), 1)
+
+    grow_with(&h, &grow_from_pool)
+    val p = alloc(&h, 20000, &link_kind)
+    assert(p != null, "the hook was asked for enough")
+    assert_eq(blocks(&h), 2)
+    assert(pool_at >= block_overhead() + block_length(20000), "and asked for at least what the request needs")
+    assert(pool_at <= block_overhead() + block_length(20000), "and no more than that, the least the hook was told")
+end grow_for_one_large_object
+
+@test("a hook that refuses leaves the allocation null and the heap as it was")
+grow_hook_refuses()
+    reset_pool(65536, 4096)
+    refuse = true
+    var home: []u8 = [0u8;1024]
+    var h = heap(&home[0], 1024, null)
+    grow_with(&h, &grow_from_pool)
+
+    var n: usize = 0
+    while alloc(&h, 64, &link_kind) != null
+        n += 1
+    assert(n > 0)
+    assert_eq(blocks(&h), 1)
+    assert_eq(capacity(&h), arena_room(&h))
+    assert(grows >= 1, "it was asked")
+    assert_eq(live(&h), n)
+
+    refuse = false
+    assert(alloc(&h, 64, &link_kind) != null, "the same request succeeds once the hook gives a block")
+    assert_eq(blocks(&h), 2)
+
+    grow_with(&h, null)
+    while alloc(&h, 64, &link_kind) != null
+        n += 1
+    assert_eq(blocks(&h), 2, "no hook, no growth")
+end grow_hook_refuses
+
+@test("add_block refuses a block too short for its record and one object, and takes one just long enough")
+grow_add_block_bounds()
+    var home: []u8 = [0u8;1024]
+    var h = heap(&home[0], 1024, null)
+    var spare: []u8 = [0u8;4096]
+
+    assert(!add_block(&h, &spare[0], 0), "nothing")
+    assert(!add_block(&h, &spare[0], block_overhead() - 1), "less than a record")
+    assert_eq(blocks(&h), 1)
+    assert_eq(capacity(&h), arena_room(&h))
+
+    // At every offset of the start within a grain, the least block that takes is no longer than
+    // `block_overhead()` and a smallest block.
+    for k in 0..<16
+        var g = heap(&home[0], 1024, null)
+        assert(add_block(&g, &spare[k], block_overhead() + block_length(0)), "the bound holds at every alignment")
+        assert_eq(blocks(&g), 2)
+
+    assert(add_block(&h, &spare[3], 3000))
+    assert_eq(blocks(&h), 2)
+    assert(capacity(&h) > arena_room(&h) + 2900, "the arena is the block less its record and lead")
+    assert(capacity(&h) <= arena_room(&h) + 3000 - 32)
+end grow_add_block_bounds
+
+@test("every payload in an added block is 16-byte aligned, whatever the block's start")
+grow_payloads_aligned()
+    var home: []u8 = [0u8;256]
+    var spare: []u8 = [0u8;8192]
+    for k in 0..<16
+        var h = heap(&home[0], 256, null)
+        assert(add_block(&h, &spare[k], 4096))
+        for i in 0..<20
+            val p = alloc(&h, 8 + usize(i), &link_kind)
+            assert(p != null)
+            assert_eq(usize(p) % 16, 0)
+end grow_payloads_aligned
+
+@test("a collection that empties an added block makes it one free block the next allocations reuse")
+grow_emptied_block_is_reused()
+    reset_pool(1048576, 16384)
+    clear_died()
+    var home: []u8 = [0u8;4096]
+    var h = heap(&home[0], 4096, null)
+    grow_with(&h, &grow_from_pool)
+
+    // Fill the home block with survivors, then put garbage in an added one.
+    var survivors: usize = 0
+    var prev: *Link = null
+    loop
+        val l = new_link(&h, 0)
+        if !in_home(&h, ptr_cast(l))
+            l.id = 1
+            break
+        l.next = ptr_cast(prev)
+        prev = l
+        survivors += 1
+    for i in 2..<100
+        val l = new_link(&h, i)
+        assert(!in_home(&h, ptr_cast(l)))
+    assert_eq(blocks(&h), 2)
+
+    root = ptr_cast(prev)
+    root2 = null
+    val used_before = used(&h)
+    collect(&h, &roots)
+    assert_eq(live(&h), survivors, "the added block's every object died")
+
+    // Its whole arena is one free block now: as many again fit without the heap growing.
+    for i in 2..<100
+        val l = new_link(&h, i)
+        assert(!in_home(&h, ptr_cast(l)), "served from the emptied block")
+    assert_eq(blocks(&h), 2, "without a block more")
+    assert_eq(used(&h), used_before, "or the high-water mark moving")
+end grow_emptied_block_is_reused
+
+private var released_total: usize = 0
+
+private release_record(p: *u8, len: usize, h: *Heap)
+    released_total += len
+
+@test("with a release hook, an emptied added block hands its pages back and its share of used falls to zero")
+grow_emptied_block_is_released()
+    reset_pool(1048576, 262144)
+    released_total = 0
+    var home: []u8 = [0u8;4096]
+    var h = heap(&home[0], 4096, null)
+    grow_with(&h, &grow_from_pool)
+    assert(release_pages(&h, &release_record, 4096))
+
+    root = ptr_cast(new_link(&h, 0))
+    root2 = null
+
+    // What the home block holds when the first allocation spills into an added one.
+    var home_used: usize = 0
+    loop
+        val before = used(&h)
+        new_link(&h, 1)
+        if blocks(&h) == 2
+            home_used = before
+            break
+    for i in 0..<4000
+        new_link(&h, 1)
+    assert_eq(blocks(&h), 2)
+    assert(used(&h) > home_used + 4000 * 48 - 1)
+
+    collect(&h, &roots)
+    assert_eq(live(&h), 1)
+    assert(released_total > 4000 * 48 - 8192, "every whole page the added block had handed out went back")
+    assert_eq(used(&h), home_used, "the added block's bump fell to its start: only the home block's part is left")
+    assert_eq(blocks(&h), 2, "the block stays the heap's, to allocate from again")
+    for i in 0..<4000
+        new_link(&h, 1)
+    assert_eq(blocks(&h), 2, "as it is: the same 4000 objects fit without the heap growing")
+end grow_emptied_block_is_released
+
+@test("a pointer between two blocks, or below every block, is foreign: ignored by mark, live to is_live")
+grow_foreign_between_blocks()
+    var region: []u8 = [0u8; 16384]
+    var h = heap(&region[0], 2048, null)
+    assert(add_block(&h, &region[8192], 4096))
+
+    // Lay out a constant in the gap, with a kind word ahead of it.
+    val gap: *u8 = &region[4096]
+    val w: **Kind = ptr_cast(gap)
+    w[0] = &link_kind
+    val c: *u8 = &region[4096 + KIND_BACK]
+    assert(is_live(&h, c), "a constant between blocks is never dead")
+    assert(!is_live(&h, null))
+
+    root = c
+    root2 = null
+    val traced = trace_calls(&h)
+    collect(&h, &roots)
+    assert_eq(trace_calls(&h), traced, "nothing in the gap was traced")
+    if option_checks then assert_eq(foreign_marks(&h), 1, "and it was counted as foreign")
+end grow_foreign_between_blocks
+
+private struct Weak
+    target: *u8
+
+private trace_none(p: *u8, h: *Heap)
+    return
+
+private weaken_weak(p: *u8, h: *Heap)
+    var w: *Weak = ptr_cast(p)
+    if w.target != null && !is_live(h, w.target) then w.target = null
+
+private var weak_kind: Kind = Kind(&trace_none, weaken = &weaken_weak)
+
+@test("a weak reference in one block to a target in another is cleared when the target dies")
+grow_weak_across_blocks()
+    var home: []u8 = [0u8;1024]
+    var spare: []u8 = [0u8;8192]
+    var h = heap(&home[0], 1024, null)
+
+    val target = new_link(&h, 1)
+    val other = new_link(&h, 2)
+
+    // Fill the home block, so the weak objects land in the added one.
+    while alloc(&h, 16, &link_kind) != null
+        continue
+    assert(add_block(&h, &spare[0], 8192))
+    val w: *Weak = ptr_cast(alloc(&h, sizeof(Weak), &weak_kind))
+    assert(!in_home(&h, ptr_cast(w)))
+    w.target = ptr_cast(target)
+    val w2: *Weak = ptr_cast(alloc(&h, sizeof(Weak), &weak_kind))
+    w2.target = ptr_cast(other)
+
+    root = ptr_cast(w)
+    root2 = ptr_cast(w2)
+    collect(&h, &roots)
+    assert(w.target == null, "the target died, and the weak slot across blocks was cleared")
+    assert(w2.target == null)
+
+    val again = new_link(&h, 3)
+    w.target = ptr_cast(again)
+    root2 = ptr_cast(again)
+    collect(&h, &roots)
+    assert(w.target == ptr_cast(again), "a live target is kept")
+end grow_weak_across_blocks
+
+@test("dispose finalizes the objects of every block")
+grow_dispose_covers_every_block()
+    reset_pool(1048576, 4096)
+    clear_died()
+    var home: []u8 = [0u8;1024]
+    var h = heap(&home[0], 1024, null)
+    grow_with(&h, &grow_from_pool)
+    for i in 0..<500
+        new_link(&h, i)
+    assert(blocks(&h) > 3)
+    dispose(&h)
+    for i in 0..<500
+        assert_eq(died[i], 1)
+    assert_eq(live(&h), 0)
+    assert_eq(live_size(&h), 0)
+end grow_dispose_covers_every_block
+
+@test("a claim on a full heap grows it by a block, and the chunk's objects are collected like any other")
+grow_claim_grows()
+    reset_pool(4194304, 4096)
+    clear_died()
+    var home: []u8 = [0u8;4096]
+    var h = heap(&home[0], 4096, null)
+
+    // Fill the home block.
+    while alloc(&h, 64, &link_kind) != null
+        continue
+    var c = chunk()
+    assert(!claim(&h, &c, 64), "no hook: a full heap refuses the claim")
+
+    grow_with(&h, &grow_from_pool)
+    assert(claim(&h, &c, 64), "with one, the claim grows the heap")
+    assert_eq(blocks(&h), 2)
+    assert(pool_at >= block_overhead() + chunk_len_of(&h), "the hook was asked for a whole chunk")
+    val p = chunk_alloc(&c, sizeof(Link), &link_kind)
+    assert(p != null)
+    assert(!in_home(&h, p))
+    var l: *Link = ptr_cast(p)
+    l.id = 7
+    retire(&h, &c)
+    root = null
+    root2 = null
+    collect(&h, &roots)
+    assert_eq(died[7], 1)
+    assert_eq(live(&h), 0)
+end grow_claim_grows
+
+// -- Counted values in objects ---------------------------------------------------------------------
+
+private var drops: [64]int = [0; 64]
+
+private struct Tracked
+    id: int
+
+impl Drop for Tracked
+    drop(self)
+        drops[usize(self.id)] += 1
+
+private clear_drops()
+    for i in 0..<64
+        drops[i] = 0
+
+// An object holding one of each kind of counted value, and a reference to another object.
+private struct Holder
+    k: &Tracked
+    s: string
+    b: Buf[int]
+    next: *u8
+
+private trace_holder(p: *u8, h: *Heap)
+    val o: *Holder = ptr_cast(p)
+    mark(h, o.next)
+
+private var holder_kind: Kind = Kind(&trace_holder, drop = &drop_as[Holder])
+
+// A kind that also has a finalizer, which must still see the counted fields whole.
+private var finalizer_saw: int = 0
+
+private finalize_holder(p: *u8, h: *Heap)
+    val o: *Holder = ptr_cast(p)
+    if !is_null(o.k) then finalizer_saw += o.k.id
+
+private var both_kind: Kind = Kind(&trace_holder, &finalize_holder, drop = &drop_as[Holder])
+
+private runtime_string(n: int) -> string = f"held ${n} and some more text than fits in a word"
+
+private holders(h: *Heap, k: *Kind, first: int, n: int) -> *Holder
+    var prev: *Holder = null
+    for i in first..<first + n
+        val o = make(h, k, Holder(Tracked(i), runtime_string(i), buf(), ptr_cast(prev)))
+        assert(o != null)
+        o.b.push(i)
+        prev = o
+    prev
+
+@test("a counted reference in an object is dropped exactly once when its owner is swept, never while reachable")
+counted_ref_dropped_once()
+    clear_drops()
+    var block: []u8 = [0u8;65536]
+    var h = heap(&block[0], 65536, null)
+
+    val top = holders(&h, &holder_kind, 1, 10)
+    root = ptr_cast(top)
+    root2 = null
+
+    for round in 0..<3
+        collect(&h, &roots)
+        assert_eq(live(&h), 10)
+        for i in 1..<11
+            assert_eq(drops[i], 0, "reachable: never dropped")
+    assert_eq(top.k.id, 10)
+    assert_eq(top.s, runtime_string(10))
+    assert_eq(top.b[0], 10)
+
+    root = null
+    collect(&h, &roots)
+    assert_eq(live(&h), 0)
+    for i in 1..<11
+        assert_eq(drops[i], 1, "swept: dropped once")
+
+    collect(&h, &roots)
+    dispose(&h)
+    for i in 1..<11
+        assert_eq(drops[i], 1, "and not again")
+end counted_ref_dropped_once
+
+@test("a share held outside the heap keeps the value alive after its collected owner dies")
+counted_ref_shared_outside()
+    clear_drops()
+    var block: []u8 = [0u8;16384]
+    var h = heap(&block[0], 16384, null)
+
+    val shared: &Tracked = Tracked(5)
+    val o = make(&h, &holder_kind, Holder(shared, "", buf(), null))
+    assert(!shared.is_unique(), "the object holds a share")
+    root = null
+    root2 = null
+    collect(&h, &roots)
+    assert(shared.is_unique(), "the sweep gave the object's share back")
+    assert_eq(drops[5], 0, "and the value lives on in its other holder")
+end counted_ref_shared_outside
+
+@test("a field assigned after alloc, a field reassigned, and a field never assigned are each let go of right")
+counted_ref_assigned_fields()
+    clear_drops()
+    var block: []u8 = [0u8;16384]
+    var h = heap(&block[0], 16384, null)
+
+    val a: *Holder = ptr_cast(alloc(&h, sizeof(Holder), &holder_kind))
+    a.k = Tracked(1)
+    a.k = Tracked(2)
+    assert_eq(drops[1], 1, "reassigning lets go of the previous occupant")
+    a.s = runtime_string(1)
+    a.b = buf()
+    a.b.push(3)
+
+    // Never assigned: every counted field is the all-zero value, which names nothing.
+    val z: *Holder = ptr_cast(alloc(&h, sizeof(Holder), &holder_kind))
+    assert(is_null(z.k))
+
+    collect(&h, &no_roots)
+    assert_eq(live(&h), 0)
+    assert_eq(drops[2], 1)
+    assert_eq(drops[1], 1)
+end counted_ref_assigned_fields
+
+@test("finalize runs before drop and still sees the counted fields")
+counted_finalize_then_drop()
+    clear_drops()
+    finalizer_saw = 0
+    var block: []u8 = [0u8;16384]
+    var h = heap(&block[0], 16384, null)
+    holders(&h, &both_kind, 1, 4)
+    collect(&h, &no_roots)
+    assert_eq(finalizer_saw, 1 + 2 + 3 + 4)
+    for i in 1..<5
+        assert_eq(drops[i], 1)
+end counted_finalize_then_drop
+
+@test("a cycle through gc handles with counted leaves is freed whole, every leaf dropped once")
+counted_cycle_with_leaves()
+    clear_drops()
+    reset_pool(1048576, 4096)
+    var home: []u8 = [0u8;2048]
+    var h = heap(&home[0], 2048, null)
+    grow_with(&h, &grow_from_pool)
+
+    // A ring of forty holders across several blocks, each with its own leaves.
+    val first = make(&h, &holder_kind, Holder(Tracked(0), runtime_string(0), buf(), null))
+    var prev = first
+    for i in 1..<40
+        val o = make(&h, &holder_kind, Holder(Tracked(i), runtime_string(i), buf(), ptr_cast(prev)))
+        o.b.push(i)
+        prev = o
+    first.next = ptr_cast(prev)
+    assert(blocks(&h) > 1)
+
+    root = ptr_cast(first)
+    root2 = null
+    collect(&h, &roots)
+    assert_eq(live(&h), 40)
+    for i in 0..<40
+        assert_eq(drops[i], 0)
+
+    root = null
+    collect(&h, &roots)
+    assert_eq(live(&h), 0)
+    for i in 0..<40
+        assert_eq(drops[i], 1, "every leaf of the ring, in every block")
+end counted_cycle_with_leaves
+
+@test("dispose drops the counted fields of everything still live")
+counted_dispose_drops()
+    clear_drops()
+    var block: []u8 = [0u8;16384]
+    var h = heap(&block[0], 16384, null)
+    root = ptr_cast(holders(&h, &holder_kind, 1, 6))
+    root2 = null
+    collect(&h, &roots)
+    assert_eq(drops[3], 0)
+    dispose(&h)
+    for i in 1..<7
+        assert_eq(drops[i], 1)
+end counted_dispose_drops
+
+@test("make answers null on a full heap and lets go of the value it was handed")
+counted_make_full_heap()
+    clear_drops()
+    var block: []u8 = [0u8;256]
+    var h = heap(&block[0], 256, null)
+    var n = 0
+    loop
+        val o = make(&h, &holder_kind, Holder(Tracked(n), "", buf(), null))
+        if o == null then break
+        n += 1
+    assert(n > 0)
+    assert_eq(drops[n], 1, "the refused value was let go of")
+    for i in 0..<n
+        assert_eq(drops[i], 0, "the stored ones were not")
+    dispose(&h)
+    for i in 0..<n + 1
+        assert_eq(drops[i], 1)
+end counted_make_full_heap
+
+@test("make over a dirty reused block stores whole, with nothing released from the bytes it lands on")
+counted_make_over_dirty_bytes()
+    clear_drops()
+    var block: []u8 = [255u8; 4096]
+    var h = heap(&block[0], 4096, null)
+    for round in 0..<5
+        for i in 0..<8
+            make(&h, &holder_kind, Holder(Tracked(i), runtime_string(i), buf(), null))
+        collect(&h, &no_roots)
+    for i in 0..<8
+        assert_eq(drops[i], 5)
+end counted_make_over_dirty_bytes

@@ -15,7 +15,24 @@ var h = gc.heap(&storage[0], 65536, null)
 ```
 
 The third argument is the heap's context: the client's own state, which a hook reads back with
-`gc.context(h)`. `null` is fine for a client that keeps none.
+`gc.context(h)`. `null` is fine for a client that keeps none. A heap that must grow past its first
+block is given a hook that hands it more (see [Growing](#growing)).
+
+**A heap local to a function is made over a `[]u8`, not a fixed array:**
+
+```sysl
+run_one(src: string) -> int
+    var block: []u8 = [0u8; 65536]
+    var h = gc.heap(&block[0], 65536, null)
+    ...
+```
+
+Over a local `[65536]u8` the first `gc.alloc(&h, …)` is refused — *'alloc' lets what it reads through
+its parameter 'h' outlive the call … holds the address of a field of 'block', a local of 'run_one'*.
+That is sysl's lifetime rule working as written, not a defect: `alloc` writes headers through
+addresses it computes from the block, which the analysis cannot place, so it counts them as letting
+the block out. A view's storage is its own rather than the frame's, and is accepted; module storage
+is too, which is what a board uses. One interpreter per test is one `[]u8` per test.
 
 ## What a client writes
 
@@ -31,7 +48,7 @@ trace_obj(p: *u8, h: *gc.Heap)
     for i in 0..<4
         gc.mark(h, o.props[i])
 
-var obj_kind: gc.Kind = gc.Kind(&trace_obj, null, null, null)
+var obj_kind: gc.Kind = gc.Kind(&trace_obj)
 
 new_obj(h: *gc.Heap, tag: int) -> *Obj
     var o: *Obj = ptr_cast(gc.alloc(h, sizeof(Obj), &obj_kind))
@@ -53,49 +70,57 @@ SIMD vector or any 16-aligned type in a payload.
 
 ## What a collected object may hold
 
-An object's payload is **zeroed by `alloc`**, on the free-list path as well as the bump path, and
-that is what a client may rely on when it stores anything reference counted. (`alloc_raw`, below, is
-the one entry point that does not, and everything in this section is what it hands to the caller.)
+**Any sysl value.** A payload may hold a `&T`, a `&sync T`, a `string`, a `Buf`, a `Map`, or a
+struct of them, beside the raw `*u8`s that point at other collected objects. Storing one takes a share
+as any field store does, and **the sweep that frees the object lets go of it**, so a sysl-side value
+lives exactly as long as its collected owner — a closure's compiled `&Lambda`, a string's bytes, a
+vector's storage. The tracer still follows only collected objects; a counted field is never traced,
+and needs no tracing, since the count keeps it.
 
-**A reference-counted value is fine, and its finaliser is how it is given back.** A `string`, a `Buf`
-and a `Map` all work: store one in, and release it in `finalize`. That is what lets a language's
-string be collected — the object is the sysl string's only owner, and finalising takes its count to
-zero — without this package reimplementing string handling over raw blocks.
+The kind says how its payload is given back, with the `drop` hook and the payload's own type:
+
+```sysl
+struct Closure
+    code: &Lambda          // counted: lives as long as the closure does
+    name: string
+    env: *u8               // a collected object: traced
+
+trace_closure(p: *u8, h: *gc.Heap)
+    val c: *Closure = ptr_cast(p)
+    gc.mark(h, c.env)
+
+var closure_kind: gc.Kind = gc.Kind(&trace_closure, drop = &gc.drop_as[Closure])
+
+new_closure(h: *gc.Heap, code: &Lambda, env: *u8) -> *Closure
+    gc.make(h, &closure_kind, Closure(code, code.name, env))
+```
+
+- **`gc.drop_as[T]`** is the drop glue of `T` as a hook: it moves the payload's value out and lets it
+  go, releasing every counted field once. It runs after `finalize`, which therefore still sees the
+  fields whole, in the sweep that frees the object and in `dispose`.
+- **`gc.make(h, kind, v)`** allocates and moves `v` in whole, answering a `*T` (`null` on a full heap,
+  where `v` is let go of instead). It writes the payload once, as `alloc_raw` does, and since the bytes
+  it lands on hold no value, the store releases nothing. A `T` aligned to more than 16 bytes traps.
+- **`alloc` and field-by-field assignment work too.** `alloc` zeroes the payload, and an all-zero
+  counted field names nothing: its first assignment releases nothing, and `drop_as` lets go of a field
+  never assigned without touching it. `is_null(o.code)` asks whether one has been.
+
+**The zeroing is what makes assignment safe.** Assigning a counted value in sysl *releases the
+previous occupant*, so the first write into a payload releases whatever bytes were already there — a
+dead object's on a reused block, the allocator's leavings on a `malloc`ed heap. On anything but zero
+bytes that release walks garbage, and the process takes a bus error later, a long way from the
+assignment. So a payload that holds counted values comes from `alloc` (zeroed) or `make` (moved in);
+an `alloc_raw` payload's counted fields are placed with `slot_put` or written as raw bytes, never
+assigned.
 
 **Release a `Buf` or a `Map` with `.release()`, never by writing an empty one.** A `Buf` and a `Map`
 are references to a core, so `x = buf()` or `x = map()` releases the old core and then *allocates* a
-new, empty one into the payload. Nothing ever releases that one: the next `alloc` of the block zeroes
-it. That is one leaked core per swept object. `x.release()` gives the core back and leaves nothing
-behind. A `string` may be emptied with `x = ""`, because a literal is never allocated.
+new, empty one into the payload. Under a kind with `drop_as` that one is let go of at the sweep, so it
+costs an allocation and nothing worse; under a kind without, nothing ever releases it. `x.release()`
+gives the core back and leaves nothing behind.
 
-**The zeroing is what makes that true.** Assigning a `string`, a `Buf` or a `Map` in sysl *releases
-the previous occupant*, so the client's first write into a payload releases whatever bytes were
-already there — a dead object's on a reused block, the allocator's leavings on a `malloc`ed heap.
-Without the zeroing the release lands on something that is not a live reference and the process
-takes a bus error later, inside a tracer or a finaliser, a long way from the assignment that caused
-it.
-
-**A counted box `&T` is NOT fine, and the failure is a segfault rather than a diagnostic.**
-
-```sysl
-struct Holder
-    k: &Payload
-
-var o: *Holder = ptr_cast(gc.alloc(&h, sizeof(Holder), &kind))
-
-o.k = boxed        // segfault
-```
-
-Zeroing the payload first does not help. A `&T` is non-nullable in sysl's model, so the release its
-assignment performs on the previous occupant has nothing to guard uninitialised bytes with — and a
-struct holding one is refused by the same rule, which is the case that bites, since a syntax tree
-node is usually exactly that shape.
-
-**The way round it is an index rather than a pointer.** Keep the boxed data in an ordinary
-reference-counted structure outside the heap and store a `usize` into the object. Where the data is a
-syntax tree that is the right arrangement anyway: a tree is immutable and acyclic, which is what
-refcounting is good at, and one tree is shared by every closure made from it rather than copied into
-each. `sysl-lang/slate` does this for its function bodies.
+**A kind with no `drop` lets go of nothing**, and a finalizer may release fields itself as before. A
+counted field in an object whose kind neither drops nor finalizes it is held for ever.
 
 ## `alloc_raw`, for a constructor that writes every byte anyway
 
@@ -122,7 +147,12 @@ things, and the first is not the obvious one:**
   here in the way it would be with a single-threaded reader.
 - **No reference-counted member may be assigned into it first**, for the reason the section above
   gives: the assignment releases the previous occupant, and the previous occupant is garbage. Such a
-  member is *initialized* by writing its raw bytes, or the object comes from `alloc`.
+  member is *placed* — `slot_put(p, v)` moves a whole value into the payload releasing nothing — or
+  written as raw bytes, or the object comes from `alloc`.
+
+**`gc.make` is `alloc_raw` and a `slot_put` in one call**, typed, so a constructor holding counted
+values gets the single write without spelling either: `gc.make(h, &kind, Obj(tag, …))`. A tracer
+never sees the payload half-built, since nothing can collect between the two.
 
 **`alloc` is the right entry point unless a measurement says otherwise.** The win exists only where
 the caller was going to write the whole payload regardless — an interpreter's object constructor,
@@ -131,9 +161,11 @@ in both arms so that the comparison is honest, `alloc_raw` is **6.4%** faster th
 benchmark that allocates and never writes makes it look like 30%, and that number is not about
 anything real.
 
-## The four hooks
+## The five hooks
 
-`Kind` carries four, of which only the first is required. Three `null`s is the ordinary case.
+`Kind` carries five, of which only the first is required; the rest default to `null`, so
+`gc.Kind(&trace)` is the ordinary case and `gc.Kind(&trace, drop = &gc.drop_as[T])` the one for a
+payload holding counted values.
 
 | hook | when it runs | what it is for |
 |---|---|---|
@@ -141,9 +173,10 @@ anything real.
 | `finalize` | during the sweep that frees it | release what it owns outside the heap |
 | `weaken` | after marking, before the sweep | clear slots whose targets did not survive |
 | `ephemeron` | between marking passes | mark the values whose keys turned out live |
+| `drop` | during the sweep that frees it, after `finalize` | let go of the payload's counted values (`drop_as[T]`) |
 
-Every hook is handed the payload and the heap: `trace`, `finalize` and `weaken` as `(*u8, *Heap) ->
-unit`, `ephemeron` as `(*u8, *Heap) -> bool`.
+Every hook is handed the payload and the heap: `trace`, `finalize`, `weaken` and `drop` as `(*u8,
+*Heap) -> unit`, `ephemeron` as `(*u8, *Heap) -> bool`. `drop` runs under `finalize`'s rules.
 
 **`finalize` is handed the heap so that it can reach `context(h)`**, which is how a runtime's
 finalizer gives a handle back to the runtime without a global. That is all the heap is for there: a
@@ -175,10 +208,12 @@ interpreter that reserves one of each kind for an out-of-memory path should take
 kind without the hooks; in one interpreter benchmark the collector went from 58 ms to 40 ms once its
 two reserves stopped counting.
 
-**Finalizers and weak passes run in address order**, not allocation order.
+**Finalizers and weak passes run in address order** within a block — the home block first, then each
+added one, newest first — not in allocation order.
 
-`dispose` finalizes everything still live and empties the heap. Without it, a finalizer that closes a
-file or releases a `Buf` never runs for anything still reachable when the program stops.
+`dispose` finalizes and drops everything still live and empties the heap. Without it, a finalizer
+that closes a file, or a counted field a `drop` would let go of, is never given back for anything
+still reachable when the program stops.
 
 ## The context
 
@@ -196,6 +231,61 @@ A client that already finds its state another way passes `null`. One that embeds
 state struct can recover that struct from `h` by subtracting the field's `offsetof`, which costs no
 load at all.
 
+## Growing
+
+```sysl
+type Grow = *extern(*Heap, usize) -> bool
+grow_with(h: *Heap, hook: Grow)                     // null takes it away
+add_block(h: *Heap, base: *u8, cap: usize) -> bool
+block_overhead() -> usize
+blocks(h: *Heap) -> usize
+capacity(h: *Heap) -> usize
+```
+
+**A heap is a list of blocks, and the caller still supplies every one.** When `alloc`, `alloc_raw`,
+`make` or `claim` finds no room in any block, it calls the heap's `Grow` hook with `least`, the fewest
+bytes a block must have to serve that request, and tries once more. The hook hands over a block with
+`add_block` and answers whether it did:
+
+```sysl
+var pool: [262144]u8 = [0u8; 262144]     // a board: pieces of a static pool
+var pool_at: usize = 0
+
+grow(h: *gc.Heap, least: usize) -> bool
+    val n = max(least, 16384)
+    if pool_at + n > pool.len then return false
+    val ok = gc.add_block(h, &pool[pool_at], n)
+    pool_at += n
+    ok
+
+gc.grow_with(&h, &grow)
+```
+
+A hosted client `malloc`s instead — usually twice what the heap already holds, `gc.capacity(&h)` —
+and frees its blocks after `dispose`. **No hook, or a hook answering `false`, is today's `null`**, and
+a heap that is never given a hook behaves exactly as a heap of one block always did.
+
+- **Objects in every block are objects like any other.** `mark`, the weak passes, the sweep and
+  `dispose` cover every block, an object may point into any block, and the bins are shared: a free
+  block of any of them serves a request of its class. Each block is an arena of its own — a free run
+  never spans two — and a request is served from free storage first, then from the untouched part of
+  the home block, then of each added one, newest first, and only then from the hook.
+- **`add_block` writes a record into the block's first bytes** (unlike `heap`, which touches nothing)
+  and enters it up to 15 bytes in, so every payload stays 16-byte aligned. A block shorter than
+  `block_overhead()` and one smallest object is refused with `false`; `block_overhead()` plus
+  `block_length` of a request is what `least` is.
+- **The hook runs inside the allocation**, under whatever lock the client holds for it, and must not
+  collect: allocation never collects. Growth does not decide *when* to collect. A client scheduling
+  collections by `live_size` (below) is unaffected; one that collected only when `alloc` answered
+  `null` must refuse from the hook until it has collected, or it grows for ever.
+- **An emptied block stays the heap's**, as one free block the next allocations reuse. With a release
+  hook ([Giving pages back](#giving-pages-back)) its pages go back too: the block's `bump` falls to its
+  start, and its share of `used` with it. A block is not unlinked and handed back to the client
+  before `dispose`; the release hook is how an emptied block's memory returns.
+- **What a block costs `mark`**: the home block's range test is inline, as before; a pointer outside
+  it is tested against each added block in turn. Grow by a factor, not a constant, so that the count
+  of blocks stays a logarithm of the heap.
+
 ## An object's kind, and a client's own descriptors
 
 ```sysl
@@ -204,11 +294,11 @@ kind_of(p: *u8) -> *Kind
 ```
 
 `kind_of(p)` answers the `*Kind` the object was allocated with, read from `p - KIND_BACK` in one load.
-**`KIND_BACK` is frozen for 0.3.x** — 16 bytes on a 64-bit target, 8 on a 32-bit one — so generated
-code may load an object's kind inline without calling anything.
+**`KIND_BACK` is frozen** — 16 bytes on a 64-bit target, 8 on a 32-bit one — so generated code may
+load an object's kind inline without calling anything.
 
-**The `Kind` layout is frozen too: four pointer-sized hooks, `trace`, `finalize`, `weaken`,
-`ephemeron`, in that order.** That is what lets a client begin its own per-type descriptor with a
+**The `Kind` layout is public: five pointer-sized hooks, `trace`, `finalize`, `weaken`, `ephemeron`,
+`drop`, in that order** (0.5.0 appended `drop`). That is what lets a client begin its own per-type descriptor with a
 `Kind` and extend it past the `Kind` as far as it likes — a variant tag, a field count, a name, a
 table of offsets. It hands `alloc` the address of the descriptor, and `kind_of` gives the descriptor
 back:
@@ -271,7 +361,7 @@ block — is still not a legal argument; the `checks` option traps on it.
 ## Checks
 
 ```hocon
-gc { git = "github.com/sysl-lang/gc", version = "0.4.1", options = { checks = true } }
+gc { git = "github.com/sysl-lang/gc", version = "0.5.0", options = { checks = true } }
 ```
 
 The `checks` option (default `false`) validates the heap as it runs and traps on the first fault:
@@ -488,11 +578,27 @@ whether its own workload is paying for a search.
 - **The ephemeron pass is O(entries × passes).** It re-walks every live object with the hook until a
   pass changes nothing. Weak maps are usually few and small; a program with many large ones would
   feel it. A heap holding no live object with the hook skips the pass entirely.
-- **One block, fixed at startup.** There is no growing. `alloc` answers `null` when the block is
-  full, and a caller that ignores that will write through it.
+- **A heap grows only through its hook.** Without one, `alloc` answers `null` when the block is
+  full, and a caller that ignores that will write through it. With one, a `mark` of an object in an
+  added block costs a range test per block ahead of it.
+- **A `drop` is a call per dead object of its kind**, beside `finalize`'s; a kind without one pays a
+  load and a compare.
 
 Each of those is a thing to fix if it ever matters, and none of them is load-bearing on the
 interface.
+
+## Migrating from 0.4.x
+
+- Nothing is required: `gc.Kind(&t, f, w, e)` still builds the same kind, `heap` still makes a heap of
+  one block, and a heap with no `Grow` hook behaves exactly as before. The floor is sysl 0.15.0.
+- `gc.Kind(&t, null, null, null)` may be written `gc.Kind(&t)`.
+- A client descriptor that begins with a `Kind` now finds its own fields one word later (`drop` was
+  appended); it is rebuilt from source, so only hand-computed offsets need a look.
+- **An index standing in for a `&T`** — the workaround 0.4 documented — may become the `&T` itself,
+  under a kind with `drop = &gc.drop_as[T]`, built with `gc.make`.
+- **A finalizer that only released counted fields** (`x.release()`, `x = ""`) may be replaced by
+  `drop = &gc.drop_as[T]`.
+- **A client that sized one block for its worst case** may start small and `grow_with` a hook.
 
 ## Migrating from 0.2.10
 
@@ -512,7 +618,7 @@ The block a consumer writes:
 
 ```hocon
 dependencies {
-  gc { git = "github.com/sysl-lang/gc", version = "0.4.1" }
+  gc { git = "github.com/sysl-lang/gc", version = "0.5.0" }
 }
 ```
 
@@ -524,6 +630,14 @@ for `collect`, which runs on one thread. The context is per heap, not per thread
 `live`, `live_size`, `weak_objects`, `ephemeron_objects`, `alloc_steps` — is updated by the
 allocation, the retire or the sweep that changes it, so each is exact whenever no `alloc`, `claim`
 or `collect` is running **and no chunk is out**.
+
+**Growth and counted fields change nothing above, and add two things to keep.** The `Grow` hook runs
+inside `alloc` or `claim`, so under the lock those already take, and `add_block` is called under it
+too; the block list is heap state like the bins. And a `drop` runs on the collecting thread: a counted
+value stored in an object that another thread also holds is let go of there, so where objects cross
+threads their counted fields are `&sync T` (or `&sync Frozen[T]`), whose counts are atomic. The
+compiler cannot check that for a payload — it is written through a raw pointer — so it is the
+client's rule, exactly as it would be for a C structure holding them.
 
 ### Chunks: allocation with no lock
 
@@ -636,6 +750,8 @@ hook: releasing on every sweep cost a churning program 1.2 s of extra system tim
   counts every byte handed to the hook.
 - **The hook runs inside `collect` or `dispose`.** So it runs with every chunk retired, under
   whatever lock the client takes for collecting, and it must not call back into the heap.
+- **Every block of a grown heap is treated the same way**, each its own arena: a block every object
+  of which died hands back every whole page it had handed out, and its `bump` falls to its start.
 
 **A heap with no hook behaves exactly as it does without this feature.** A board has nothing to
 release to, and the package still asks for no operating system: the `mmap` belongs to the client.
@@ -646,7 +762,19 @@ release to, and the package still asks for no operating system: the `mmap` belon
 sysl test .
 sysl test . --option checks=true
 SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .
+(cd leaks && SYSL_COUNT_ALLOCS=1 sysl run --lib .. .)
+(cd board && sysl build-c . --lib .. --target thumb-freestanding-softfp)
 ```
+
+`leaks/` builds a ring of 2,000 objects over twenty-odd grown blocks, each holding a `&T`, a run-time
+`string` and a `Buf`, and checks that every counted allocation is given back: it reports nothing on
+stderr. With `NO_DROP=1` the same ring under a kind with no `drop` reports 7,999 left live, which is
+what shows the check can fail. `board/` is a heap that grows into pieces of a static pool, built for
+a Cortex-M with no operating system and no allocator.
+
+The growth and counted-field tests (`grow_tests.sysl`) are checked the same way: with the sweep
+walking only the home block six of them fail; with the sweep's `drop` call removed, six counted-field
+tests fail; with `dispose`'s removed and the mark's range test blind to added blocks, six more.
 
 The suite runs both ways. With `checks` off the tests that exist to see a check trap say `skip`, so a
 plain run reports what it did not exercise rather than passing them unearned; with it on they run,
