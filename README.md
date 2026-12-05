@@ -762,8 +762,8 @@ release to, and the package still asks for no operating system: the `mmap` belon
 sysl test .
 sysl test . --option checks=true
 SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .
-(cd leaks && SYSL_COUNT_ALLOCS=1 sysl run --lib .. .)
-(cd board && sysl build-c . --lib .. --target thumb-freestanding-softfp)
+(cd leaks && SYSL_COUNT_ALLOCS=1 sysl run .)
+(cd board && sysl build-c . --target thumb-freestanding-softfp)
 ```
 
 `leaks/` builds a ring of 2,000 objects over twenty-odd grown blocks, each holding a `&T`, a run-time

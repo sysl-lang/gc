@@ -1,6 +1,6 @@
 // The counted-heap check for this package: from here,
 //
-//     SYSL_COUNT_ALLOCS=1 sysl run --lib .. .
+//     SYSL_COUNT_ALLOCS=1 sysl run .
 //
 // prints two lines and nothing on stderr; a counted allocation still live at exit is reported there.
 // `NO_DROP=1` runs the same ring under a kind with no `drop`, and the report names every leaf it
@@ -11,4 +11,8 @@ package {
   name    = "gcleaks"
   version = "0.0.0"
   sysl    = "0.15.0"
+}
+
+dependencies {
+  gc { path = ".." }
 }

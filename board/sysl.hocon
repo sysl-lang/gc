@@ -1,6 +1,6 @@
 // The bare-metal check for this package: from here,
 //
-//     sysl build-c . --lib .. --target thumb-freestanding-softfp
+//     sysl build-c . --target thumb-freestanding-softfp
 //
 // builds an archive for a Cortex-M with no operating system and no allocator, of a heap that grows
 // into pieces of a static pool and holds objects made with `make` and given back with `drop_as`. A
@@ -11,4 +11,8 @@ package {
   name    = "gcboard"
   version = "0.0.0"
   sysl    = "0.15.0"
+}
+
+dependencies {
+  gc { path = ".." }
 }
