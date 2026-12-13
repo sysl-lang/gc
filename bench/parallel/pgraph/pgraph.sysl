@@ -37,6 +37,7 @@ trace_array(p: *u8, h: *gc.Heap)
 var leaf: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 0, [0, 0, 0, 0])
 var record: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 3, [0, 8, 16, 0])
 var vector: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 1, [8, 0, 0, 0])
+var cons: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 2, [0, 8, 0, 0])
 
 // The root array's `Weaker` runs once marking is final, and the root is the first block of the
 // arena, so the weak walk reaches it first: the time it stamps is where the mark phase ended.
@@ -127,14 +128,64 @@ private stop_pool()
 // count times `rounds` collections that mark every object and free nothing: the mark phase on the
 // first graph, the whole collection on the second.
 run(conns: usize, per: usize, rounds: int)
-    build_and_time(conns, per, rounds, true)
-    build_and_time(conns, per, rounds, false)
+    build_and_time(Shape.Wide, conns, per, rounds, true)
+    build_and_time(Shape.Wide, conns, per, rounds, false)
 
-private build_and_time(conns: usize, per: usize, rounds: int, stamped: bool)
+// The same timings over a heap with almost nothing to share: a list of `cells` cons cells whose heads
+// are each a list of `per` cells -- what a program's `List[List[int]]` is -- under one root. A marker
+// tracing it never holds more than a couple of objects.
+run_chain(cells: usize, per: usize, rounds: int)
+    build_and_time(Shape.Chain, cells, per, rounds, true)
+    build_and_time(Shape.Chain, cells, per, rounds, false)
+
+// And over a balanced binary tree `depth` levels deep, where a marker holds about one untraced
+// sibling per level: what a program's sorted map is.
+run_tree(depth: usize, rounds: int)
+    build_and_time(Shape.Tree, depth, 0, rounds, true)
+    build_and_time(Shape.Tree, depth, 0, rounds, false)
+
+private enum Shape
+    Wide
+    Chain
+    Tree
+
+private build_and_time(shape: Shape, n: usize, per: usize, rounds: int, stamped: bool)
     block = [0; 1048576 * 512]
     hp = gc.heap(&block[0], block.len, null)
+    root = array_of(if shape == Shape.Wide then n else 1, if stamped then &stamped_kind else &root_kind)
+    shape match
+        Wide -> build_wide(n, per)
+        Chain -> set(root, 0, build_chain(n, per))
+        Tree -> set(root, 0, build_tree(n))
 
-    root = array_of(conns, if stamped then &stamped_kind else &root_kind)
+    gc.collect(&hp, &roots)
+    val objects = gc.live(&hp)
+    if stamped then print(f"objects=${objects} live=${gc.live_size(&hp) / 1024} KiB\n")
+    time_markers(rounds, objects, stamped)
+    gc.dispose(&hp)
+
+private build_tree(depth: usize) -> *u8
+    if depth == 0 then return null
+    val node = obj(24, &cons.kind)
+    put(node, 0, build_tree(depth - 1))
+    put(node, 8, build_tree(depth - 1))
+    node
+
+private build_chain(cells: usize, per: usize) -> *u8
+    var outer: *u8 = null
+    for _ in 0..<cells
+        var inner: *u8 = null
+        for _ in 0..<per
+            val cell = obj(24, &cons.kind)
+            put(cell, 8, inner)
+            inner = cell
+        val cell = obj(24, &cons.kind)
+        put(cell, 0, inner)
+        put(cell, 8, outer)
+        outer = cell
+    outer
+
+private build_wide(conns: usize, per: usize)
     var all: []*u8 = [null; conns * per]
     for i in 0..<all.len
         all[i] = request()
@@ -157,10 +208,7 @@ private build_and_time(conns: usize, per: usize, rounds: int, stamped: bool)
             set(a, k, all[c * per + k])
         set(root, c, a)
 
-    gc.collect(&hp, &roots)
-    val objects = gc.live(&hp)
-    if stamped then print(f"objects=${objects} live=${gc.live_size(&hp) / 1024} KiB\n")
-
+private time_markers(rounds: int, objects: usize, stamped: bool)
     slots = [gc.marker(); 8]
     for n in [1usize, 2, 4, 8]
         gc.mark_in_parallel(&hp, &slots[0], n, &wake)
@@ -182,8 +230,10 @@ private build_and_time(conns: usize, per: usize, rounds: int, stamped: bool)
             if k == 0 || t1 - t0 < best_all then best_all = t1 - t0
             assert(gc.live(&hp) == objects, "a collection that frees nothing keeps every object")
         stop_pool()
+        var shares: usize = 0
+        for k in 0..<gc.markers_joined(&hp)
+            shares += gc.marker_shares(&slots[k])
         if stamped
-            print(f"markers=${n} joined=${gc.markers_joined(&hp)} mark: best=${best} us mean=${total / long(rounds)} us\n")
+            print(f"markers=${n} joined=${gc.markers_joined(&hp)} mark: best=${best} us mean=${total / long(rounds)} us hand-overs=${shares}\n")
         else
             print(f"markers=${n} joined=${gc.markers_joined(&hp)} collect, no weak walk: best=${best_all} us mean=${total_all / long(rounds)} us\n")
-    gc.dispose(&hp)

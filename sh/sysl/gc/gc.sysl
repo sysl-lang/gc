@@ -345,10 +345,14 @@ struct Heap
 
     // Parallel marking -- see `mark_in_parallel`. In a heap: the markers' slots and how many, the hook
     // that wakes helpers, and the shared state of the mark running now. In a marker's copy of the heap
-    // (`Marker.heap`): `main` is the heap it marks for, and `held` is the length of its own grey list.
-    // `main` is `null` in a heap itself, which is the one test `shade` makes to tell the two apart.
+    // (`Marker.heap`): `main` is the heap it marks for, `held` is the length of its own grey list,
+    // `shared_at` is what `traced` was when it last handed work over or took some, and `shares` is how
+    // many segments it has handed over in this mark. `main` is `null` in a heap itself, which is the
+    // one test `shade` makes to tell the two apart.
     private main: *Heap
     private held: usize
+    private shared_at: usize
+    private shares: usize
     private slots: *Marker
     private nslots: usize
     private assist_hook: Assist
@@ -749,7 +753,7 @@ heap(base: *u8, cap: usize, ctx: *u8) -> Heap
     val lead = lead_of(usize(base))
     val room = room_of(cap, lead)
     Heap(Region(&base[lead], room, 0, null), ctx, [null; NBINS], null, 0, 0, 0, 0u64, 0u64, 0, 0, 0, 0, 0, chunk_length(room), 0, 0, [null; RING], null, 0, 0, null, 1, room, room,
-         null, 0, null, 0, null, SpinLock(0), false, 0, 0, 0, 0, 0, [Segment(null, null, 0); SEGS])
+         null, 0, 0, 0, null, 0, null, SpinLock(0), false, 0, 0, 0, 0, 0, [Segment(null, null, 0); SEGS])
 
 // How far into a block at address `a` its first header goes, so that the payload after it lands on
 // a 16-byte boundary: less than a grain.
@@ -1480,11 +1484,30 @@ const PARALLEL: bool = false
 // thread assists too, and `collect` returns only once every thread that joined the mark has left it.
 type Assist = *extern(@lets_out *Heap, usize) -> unit
 
-// How many segments the pool holds before a handed-over segment is spliced onto the top one, and the
-// most objects a marker hands over at once. Module-visible so that the tests can build graphs either
-// side of them.
+// How many segments the pool holds before a handed-over segment is spliced onto the top one, the
+// most objects a marker hands over at once, and the work a hand-over must wait for (`share_due`).
+// Module-visible so that the tests can build graphs either side of them.
 private[gc] const SEGS: usize = 32
 private[gc] const SHARE_MAX: usize = 256
+private[gc] const SHARE_WORK: u64 = 4096
+
+// Whether a marker holding `held` grey objects, having traced `since` objects since it last handed
+// work over or took some, may hand work over now (another marker being idle and the pool empty).
+//
+// **A hand-over costs the same whatever it carries** -- the lock, the idle marker noticing, the
+// objects' lines moving to another core -- so it must carry enough to pay for itself, and how much a
+// grey object is worth is not known until it is traced. What is known is how many a marker holds and
+// how long it has gone on holding them, and the product of the two must reach `SHARE_WORK`: a marker
+// that has just greyed a wide object's thousand children shares at once; one that holds two -- the
+// next cell of a list and the head of the list in it -- shares once per couple of thousand objects
+// traced, so a chain is marked by one marker at a time and the hand-overs cost it next to nothing; a
+// balanced tree, where a marker holds one sibling per level, shares every few hundred. One object
+// held is never shared: the marker would have to wait for it back.
+@inline
+private[gc] share_due(held: usize, since: usize) -> bool = held > 1 && u64(held) * u64(since) >= SHARE_WORK
+
+// How many of `held` grey objects a hand-over carries: half, and at most `SHARE_MAX`.
+private[gc] share_count(held: usize) -> usize = if held / 2 > SHARE_MAX then SHARE_MAX else held / 2
 
 // The roots are split into segments this long, so that markers have something to take at once.
 private const ROOT_SEG: usize = 64
@@ -1532,6 +1555,9 @@ markers_joined(h: *Heap) -> usize = h.joined
 
 // How many objects this marker traced in the last collection it joined.
 marker_traces(m: *Marker) -> usize = m.heap.traced
+
+// How many runs of grey objects this marker handed to idle markers in the last collection it joined.
+marker_shares(m: *Marker) -> usize = m.heap.shares
 
 private slot_at(h: *Heap, i: usize) -> *Marker = ptr_cast(usize(h.slots) + i * sizeof(Marker))
 
@@ -1588,6 +1614,7 @@ private run_marker(h: *Heap, m: *Heap)
                     h.lock.unlock()
                     m.graylist = s.first
                     m.held = s.count
+                    m.shared_at = m.traced
                     break
                 // `inside` is read atomically even under the lock: a marker that saw the end
                 // leaves without taking it.
@@ -1611,14 +1638,16 @@ private drain_shared(h: *Heap, m: *Heap)
             prefetch(next, Read, High)
             m.traced += 1
             o.kind.trace(payload_of(o), m)
-            if m.held > 1 && atomic_load(&h.idle, Relaxed) != 0 && atomic_load(&h.nsegs, Relaxed) == 0
+            if share_due(m.held, m.traced - m.shared_at) && atomic_load(&h.idle, Relaxed) != 0 && atomic_load(&h.nsegs, Relaxed) == 0
                 share(h, m)
         settle(m)
         if m.graylist == null then return
 
 // Hand the first half of a marker's list (at most `SHARE_MAX`) to the pool.
 private share(h: *Heap, m: *Heap)
-    val k = if m.held / 2 > SHARE_MAX then SHARE_MAX else m.held / 2
+    val k = share_count(m.held)
+    m.shared_at = m.traced
+    m.shares += 1
     val first = m.graylist
     var last = first
     for _ in 1..<k
@@ -1658,6 +1687,8 @@ private mark_shared(h: *Heap)
         m.main = h
         m.graylist = null
         m.held = 0
+        m.shared_at = 0
+        m.shares = 0
         m.traced = 0
         m.foreign = 0
 

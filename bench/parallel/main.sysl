@@ -4,3 +4,10 @@ import pgraph
 // requests each -- shuffled among garbage, marked by 1, 2, 4 and 8 threads; then four times that.
 pgraph.run(4096, 9, 10)
 pgraph.run(4096, 36, 10)
+
+// About 2.2 million cons cells, 52 MB: a list of 200,000 cells whose heads are lists of 10, which
+// leaves the markers almost nothing to share.
+pgraph.run_chain(200000, 10, 10)
+
+// About 2.1 million cons cells in a balanced binary tree 21 levels deep.
+pgraph.run_tree(21, 10)
