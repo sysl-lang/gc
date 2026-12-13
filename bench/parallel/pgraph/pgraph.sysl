@@ -1,0 +1,189 @@
+module pgraph
+
+import sh.sysl.gc
+import sysl.time
+import sysl.raw.ptr_cast
+import sysl.sync.Atomic
+import sysl.threads.{spawn, yield_now, Thread}
+import sysl.buf.{Buf, buf}
+
+// A heap shaped like a server's under load: `conns` connections, each an array of `per` requests,
+// each request a record holding a string, a vector whose array holds four small leaves, and a header
+// array of four more -- thirteen objects and about 690 bytes a request. A request's objects are made
+// together, with garbage after each, and the connections reach their requests in an order unrelated
+// to their addresses, as a long-running server's do. Every object has one of two tracers, which read
+// the reference offsets off a descriptor beginning with the collector's `Kind`, as a runtime's do.
+//
+// The helpers are a pool started once per marker count, as a runtime's parked threads are: each
+// waits on a generation counter, and the hook bumps it.
+
+struct Desc
+    kind: gc.Kind
+    refs: usize
+    off: [4]usize
+
+trace_desc(p: *u8, h: *gc.Heap)
+    val d: *Desc = ptr_cast(gc.kind_of(p))
+    for i in 0..<d.refs
+        val slot: **u8 = ptr_cast(usize(p) + d.off[i])
+        gc.mark(h, *slot)
+
+trace_array(p: *u8, h: *gc.Heap)
+    val count: *usize = ptr_cast(p)
+    val slots: **u8 = ptr_cast(usize(p) + 8)
+    for i in 0..<*count
+        gc.mark(h, slots[i])
+
+var leaf: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 0, [0, 0, 0, 0])
+var record: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 3, [0, 8, 16, 0])
+var vector: Desc = Desc(gc.Kind(&trace_desc, null, null, null), 1, [8, 0, 0, 0])
+
+// The root array's `Weaker` runs once marking is final, and the root is the first block of the
+// arena, so the weak walk reaches it first: the time it stamps is where the mark phase ended.
+private var mark_end: long = 0
+
+stamp_mark_end(p: *u8, h: *gc.Heap)
+    mark_end = time.monotonic().us
+
+var stamped_kind: gc.Kind = gc.Kind(&trace_array, null, &stamp_mark_end, null)
+
+// That stamp costs a weak walk of the whole arena, which a heap with no weak object never makes, so
+// the whole collection is timed again over a root of this kind instead.
+var root_kind: gc.Kind = gc.Kind(&trace_array, null, null, null)
+var array_kind: gc.Kind = gc.Kind(&trace_array, null, null, null)
+
+private var root: *u8 = null
+
+roots(h: *gc.Heap)
+    gc.mark(h, root)
+
+// The heap is module storage so that the pool's threads may be handed it.
+private var block: []u8 = []
+private var hp: gc.Heap = gc.heap(null, 0, null)
+private var slots: []gc.Marker = []
+
+private var generation: Atomic[u64] = Atomic(0u64)
+private var quit: Atomic[bool] = Atomic(false)
+private var pool: Buf[Thread] = buf()
+
+private helper(h: *gc.Heap)
+    var seen: u64 = 0
+    loop
+        if quit.load() then return
+        val g = generation.load()
+        if g != seen
+            seen = g
+            gc.assist(h)
+        else
+            yield_now()
+
+wake(h: *gc.Heap, n: usize)
+    generation.add(1u64)
+
+private array_of(n: usize, k: *gc.Kind) -> *u8
+    val a = gc.alloc(&hp, 8 + n * 8, k)
+    assert(a != null, "the arena holds the array")
+    val count: *usize = ptr_cast(a)
+    *count = n
+    a
+
+private set(a: *u8, i: usize, v: *u8)
+    val s: **u8 = ptr_cast(usize(a) + 8 + i * 8)
+    *s = v
+
+private put(p: *u8, off: usize, v: *u8)
+    val slot: **u8 = ptr_cast(usize(p) + off)
+    *slot = v
+
+private obj(size: usize, k: *gc.Kind) -> *u8
+    val p = gc.alloc(&hp, size, k)
+    assert(p != null, "the arena holds the graph")
+    p
+
+private request() -> *u8
+    val r = obj(24, &record.kind)
+    put(r, 0, obj(48, &leaf.kind))
+    val v = obj(16, &vector.kind)
+    val a = array_of(4, &array_kind)
+    for i in 0..<4
+        set(a, i, obj(16, &leaf.kind))
+    put(v, 8, a)
+    put(r, 8, v)
+    val m = array_of(4, &array_kind)
+    for i in 0..<4
+        set(m, i, obj(16, &leaf.kind))
+    put(r, 16, m)
+    obj(256, &leaf.kind)
+    r
+
+private stop_pool()
+    quit.store(true)
+    for i in 0..<pool.len()
+        assert(pool[i].join())
+    pool = buf()
+    quit.store(false)
+
+// Builds the graph twice -- once under a stamping root, once under a plain one -- and for each marker
+// count times `rounds` collections that mark every object and free nothing: the mark phase on the
+// first graph, the whole collection on the second.
+run(conns: usize, per: usize, rounds: int)
+    build_and_time(conns, per, rounds, true)
+    build_and_time(conns, per, rounds, false)
+
+private build_and_time(conns: usize, per: usize, rounds: int, stamped: bool)
+    block = [0; 1048576 * 512]
+    hp = gc.heap(&block[0], block.len, null)
+
+    root = array_of(conns, if stamped then &stamped_kind else &root_kind)
+    var all: []*u8 = [null; conns * per]
+    for i in 0..<all.len
+        all[i] = request()
+
+    var s: u64 = 88172645463325252
+    var i = all.len
+    while i > 1
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        val j = usize(s % u64(i))
+        i -= 1
+        val t = all[i]
+        all[i] = all[j]
+        all[j] = t
+
+    for c in 0..<conns
+        val a = array_of(per, &array_kind)
+        for k in 0..<per
+            set(a, k, all[c * per + k])
+        set(root, c, a)
+
+    gc.collect(&hp, &roots)
+    val objects = gc.live(&hp)
+    if stamped then print(f"objects=${objects} live=${gc.live_size(&hp) / 1024} KiB\n")
+
+    slots = [gc.marker(); 8]
+    for n in [1usize, 2, 4, 8]
+        gc.mark_in_parallel(&hp, &slots[0], n, &wake)
+        for k in 1..<n
+            pool.push(spawn(&helper, &hp).unwrap())
+
+        var best: long = 0
+        var total: long = 0
+        var best_all: long = 0
+        var total_all: long = 0
+        for k in 0..<rounds
+            val t0 = time.monotonic().us
+            gc.collect(&hp, &roots)
+            val t1 = time.monotonic().us
+            val us = mark_end - t0
+            total += us
+            total_all += t1 - t0
+            if k == 0 || us < best then best = us
+            if k == 0 || t1 - t0 < best_all then best_all = t1 - t0
+            assert(gc.live(&hp) == objects, "a collection that frees nothing keeps every object")
+        stop_pool()
+        if stamped
+            print(f"markers=${n} joined=${gc.markers_joined(&hp)} mark: best=${best} us mean=${total / long(rounds)} us\n")
+        else
+            print(f"markers=${n} joined=${gc.markers_joined(&hp)} collect, no weak walk: best=${best_all} us mean=${total_all / long(rounds)} us\n")
+    gc.dispose(&hp)

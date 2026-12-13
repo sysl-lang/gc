@@ -1,0 +1,447 @@
+module sh.sysl.gc
+@tests
+
+import sysl.raw.ptr_cast
+import sysl.threads.{scope, spawn, Thread}
+import sysl.buf.{Buf, buf}
+
+// What parallel marking claims, run by `sysl test .`: with any number of markers, every object
+// reachable from the roots is traced exactly once and kept, and everything else dies -- whatever the
+// shape of the graph, however the threads arrive, and however many of them the hook brings.
+//
+// A lost mark -- an object reachable only through a pointer another marker is scanning, left white --
+// shows as that object's finalizer running while it is still reachable; a mark bit set without an
+// atomic shows as an object pushed twice, which `trace_calls` counts. Each graph is collected many
+// times, because a race that loses one mark in a thousand collections is still a race.
+
+private struct PNode
+    id: usize
+    count: usize
+
+private pkids(p: *u8) -> **u8 = ptr_cast(usize(p) + sizeof(PNode))
+
+private phead(p: *u8) -> *PNode = ptr_cast(p)
+
+private trace_pnode(p: *u8, h: *Heap)
+    val n = phead(p)
+    val kids = pkids(p)
+    for i in 0..<n.count
+        mark(h, kids[i])
+
+private var pdead: []bool = []
+
+private note_pdeath(p: *u8, h: *Heap)
+    pdead[phead(p).id] = true
+
+private var pnode_kind: Kind = Kind(&trace_pnode, &note_pdeath, null, null)
+
+private var proots: []*u8 = []
+
+private proots_of(h: *Heap)
+    for p in proots
+        mark(h, p)
+
+private var pseed: u64 = 88172645463325252
+
+private prandom() -> u64
+    pseed = pseed ^ (pseed << 13)
+    pseed = pseed ^ (pseed >> 7)
+    pseed = pseed ^ (pseed << 17)
+    pseed
+
+private pnew(h: *Heap, id: usize, count: usize) -> *u8
+    val p = alloc(h, sizeof(PNode) + count * sizeof(usize), &pnode_kind)
+    assert(p != null, "the arena holds the node")
+    phead(p).id = id
+    phead(p).count = count
+    p
+
+// -- The hooks -------------------------------------------------------------------------------------
+
+// How the hook brings its helpers: started on a scope it joins before returning, or started and left
+// running for the test to join once `collect` has returned. `extra` more than the hook was asked for.
+private var detached: bool = false
+private var extra: usize = 0
+private var started: Buf[Thread] = buf()
+
+private assist_on(h: *Heap)
+    assist(h)
+
+private hook_threads(h: *Heap, n: usize)
+    if detached
+        for i in 0..<n + extra
+            started.push(spawn(&assist_on, &ph).unwrap())
+    else
+        scope((s) ->
+            for i in 0..<n + extra
+                s.spawn(() -> assist(h)))
+
+private join_started()
+    for i in 0..<started.len()
+        assert(started[i].join())
+    started = buf()
+
+// The heap the tests mark in parallel lives in module storage, so a detached thread may be handed it.
+private var ph: Heap = heap(null, 0, null)
+private var pblock: []u8 = []
+private var pslots: []Marker = []
+
+private parallel_heap(bytes: usize, n: usize)
+    pblock = [0u8; bytes]
+    ph = heap(&pblock[0], bytes, null)
+    pslots = [marker(); n]
+    mark_in_parallel(&ph, &pslots[0], n, &hook_threads)
+
+private reach(nodes: []*u8) -> []bool
+    var seen: []bool = [false; nodes.len]
+    var stack: Buf[*u8] = buf()
+    for r in proots
+        if r != null && !seen[phead(r).id]
+            seen[phead(r).id] = true
+            stack.push(r)
+    while stack.len() > 0
+        val p = stack.pop().unwrap()
+        val kids = pkids(p)
+        for i in 0..<phead(p).count
+            val k = kids[i]
+            if k != null && !seen[phead(k).id]
+                seen[phead(k).id] = true
+                stack.push(k)
+    seen
+
+// Collect `ph` and check every node alive going in against the test's own walk.
+private pcollect(nodes: []*u8, alive: *[]bool, note: string) -> usize
+    val want = reach(nodes)
+    var expected: usize = 0
+    for i in 0..<nodes.len
+        if want[i] then expected += 1
+        pdead[i] = false
+
+    val before = trace_calls(&ph)
+    collect(&ph, &proots_of)
+    if detached then join_started()
+    assert_eq(trace_calls(&ph) - before, expected, f"${note}: every reachable node is traced exactly once")
+    assert_eq(live(&ph), expected, f"${note}: and nothing else survives")
+    assert_eq(ring_parked(&ph), 0, f"${note}: and no header waits in the ring")
+    for i in 0..<nodes.len
+        if (*alive)[i]
+            assert(pdead[i] == !want[i], f"${note}: node ${i} lives exactly when it is reachable")
+            (*alive)[i] = want[i]
+    var traced: usize = 0
+    for i in 0..<markers_joined(&ph)
+        traced += marker_traces(&pslots[i])
+    if markers_joined(&ph) > 0
+        assert_eq(traced, expected, f"${note}: the markers' own counts add up to what was traced")
+    expected
+
+private finish_graph()
+    proots = []
+    collect(&ph, &proots_of)
+    if detached then join_started()
+    assert_eq(live(&ph), 0, "with no roots everything dies")
+    dispose(&ph)
+    pdead = []
+
+// A random graph of `n` nodes of up to `fan` children each, `r` random roots, collected `rounds` times
+// with every root kept, then with half of them dropped.
+private random_pgraph(markers: usize, n: usize, fan: u64, r: usize, rounds: usize)
+    parallel_heap(n * (64 + 8 * usize(fan)) + 1048576, markers)
+    pdead = [false; n]
+    pseed = 88172645463325252
+    var nodes: []*u8 = [null; n]
+    for i in 0..<n
+        nodes[i] = pnew(&ph, i, usize(prandom() % (fan + 1)))
+    for i in 0..<n
+        val kids = pkids(nodes[i])
+        for k in 0..<phead(nodes[i]).count
+            kids[k] = if prandom() % 8 == 0 then null else nodes[usize(prandom() % u64(n))]
+    proots = [null; r]
+    for i in 0..<r
+        proots[i] = nodes[usize(prandom() % u64(n))]
+
+    var alive: []bool = [true; n]
+    val first = pcollect(nodes, &alive, "first collection")
+    for i in 1..<rounds
+        assert_eq(pcollect(nodes, &alive, "again"), first, "the same graph keeps the same nodes")
+    for i in 0..<r
+        if i % 2 == 0 then proots[i] = null
+    assert(pcollect(nodes, &alive, "half the roots dropped") <= first)
+    finish_graph()
+
+@test("a random graph marked by 2, 4 and 8 markers keeps exactly what is reachable, each node traced once")
+par_random_graph()
+    detached = false
+    for m in [2usize, 4, 8]
+        random_pgraph(m, 20000, 5, 40, 20)
+
+@test("and so it does when the helpers are left running and join the collecting thread late")
+par_random_graph_detached()
+    detached = true
+    for m in [2usize, 4, 8]
+        random_pgraph(m, 20000, 5, 40, 20)
+    detached = false
+
+@test("a graph of fewer nodes than the prefetch ring holds is marked completely in parallel")
+par_tiny_graph()
+    random_pgraph(4, 5, 2, 2, 50)
+    random_pgraph(4, 1, 1, 1, 50)
+
+@test("more roots than the pool has segments for are spliced, and every one is marked")
+par_many_roots()
+    random_pgraph(4, 50000, 3, 40000, 5)
+
+// Many hubs sharing one set of leaves, each leaf reachable through every hub: the markers race for
+// every leaf, and a leaf left white by the race dies while reachable. Collected two hundred times.
+@test("leaves reached through many hubs at once are each marked once and never lost, two hundred times over")
+par_shared_leaves()
+    for d in [false, true]
+        detached = d
+        val hubs: usize = 64
+        val leaves: usize = 4000
+        parallel_heap(32 * 1048576, 8)
+        pdead = [false; hubs + leaves + 1]
+        var nodes: []*u8 = [null; hubs + leaves + 1]
+        nodes[0] = pnew(&ph, 0, hubs)
+        for i in 0..<hubs
+            nodes[1 + i] = pnew(&ph, 1 + i, leaves)
+            pkids(nodes[0])[i] = nodes[1 + i]
+        for j in 0..<leaves
+            nodes[1 + hubs + j] = pnew(&ph, 1 + hubs + j, 0)
+        for i in 0..<hubs
+            for j in 0..<leaves
+                pkids(nodes[1 + i])[(j + i * 61) % leaves] = nodes[1 + hubs + j]
+        proots = [nodes[0]]
+        var alive: []bool = [true; nodes.len]
+        for round in 0..<200
+            assert_eq(pcollect(nodes, &alive, "shared leaves"), nodes.len)
+        finish_graph()
+    detached = false
+
+@test("a chain of 300,000 nodes, which no second marker can help with, is marked in parallel without a hang")
+par_deep_chain()
+    val depth: usize = 300000
+    parallel_heap(64 * 1048576, 8)
+    pdead = [false; depth]
+    var nodes: []*u8 = [null; depth]
+    for i in 0..<depth
+        nodes[i] = pnew(&ph, i, 1)
+    for i in 0..<depth - 1
+        pkids(nodes[i])[0] = nodes[i + 1]
+    pkids(nodes[depth - 1])[0] = null
+    proots = [nodes[0]]
+    var alive: []bool = [true; depth]
+    assert_eq(pcollect(nodes, &alive, "deep chain"), depth)
+    pkids(nodes[depth / 2])[0] = null
+    assert_eq(pcollect(nodes, &alive, "cut chain"), depth / 2 + 1)
+    finish_graph()
+
+@test("one huge object holding every other node is shared out among the markers and marked completely")
+par_one_huge_object()
+    val n: usize = 200000
+    parallel_heap(64 * 1048576, 4)
+    pdead = [false; n + 1]
+    var nodes: []*u8 = [null; n + 1]
+    nodes[0] = pnew(&ph, 0, n)
+    for i in 1..<n + 1
+        nodes[i] = pnew(&ph, i, 2)
+        pkids(nodes[0])[i - 1] = nodes[i]
+    for i in 1..<n + 1
+        pkids(nodes[i])[0] = nodes[1 + usize(prandom() % u64(n))]
+        pkids(nodes[i])[1] = null
+    proots = [nodes[0]]
+    var alive: []bool = [true; n + 1]
+    var most: usize = 0
+    for round in 0..<5
+        assert_eq(pcollect(nodes, &alive, "huge object"), n + 1)
+        var working: usize = 0
+        for i in 0..<markers_joined(&ph)
+            if marker_traces(&pslots[i]) > 0 then working += 1
+        if working > most then most = working
+    assert(most >= 2, "the one object's children were shared out: more than one marker traced some")
+    finish_graph()
+
+@test("a wide tree -- one root, a thousand children, each with a hundred leaves -- is marked completely")
+par_wide_tree()
+    val kids: usize = 1000
+    val per: usize = 100
+    val n = 1 + kids + kids * per
+    parallel_heap(64 * 1048576, 8)
+    pdead = [false; n]
+    var nodes: []*u8 = [null; n]
+    nodes[0] = pnew(&ph, 0, kids)
+    var next: usize = 1 + kids
+    for i in 0..<kids
+        nodes[1 + i] = pnew(&ph, 1 + i, per)
+        pkids(nodes[0])[i] = nodes[1 + i]
+        for j in 0..<per
+            nodes[next] = pnew(&ph, next, 0)
+            pkids(nodes[1 + i])[j] = nodes[next]
+            next += 1
+    proots = [nodes[0]]
+    var alive: []bool = [true; n]
+    for round in 0..<10
+        assert_eq(pcollect(nodes, &alive, "wide tree"), n)
+    pkids(nodes[0])[kids / 2] = null
+    assert_eq(pcollect(nodes, &alive, "one subtree cut"), n - 1 - per)
+    finish_graph()
+
+@test("an empty heap, and a heap whose roots grey nothing, collect in parallel and leave nothing")
+par_empty()
+    parallel_heap(1048576, 4)
+    proots = []
+    pdead = []
+    collect(&ph, &proots_of)
+    assert_eq(live(&ph), 0)
+    assert_eq(trace_calls(&ph), 0)
+    for i in 0..<100
+        pnew(&ph, 0, 0)
+    pdead = [false]
+    collect(&ph, &proots_of)
+    assert_eq(live(&ph), 0, "nothing rooted, nothing kept")
+    assert_eq(trace_calls(&ph), 0)
+    dispose(&ph)
+    pdead = []
+
+@test("helpers beyond the slots, and a call to assist with no mark open, answer at once")
+par_extra_helpers()
+    extra = 5
+    detached = false
+    random_pgraph(3, 5000, 4, 20, 10)
+    assert(markers_joined(&ph) <= 3, "never more markers than slots")
+    detached = true
+    random_pgraph(3, 5000, 4, 20, 10)
+    extra = 0
+    detached = false
+    assist(&ph)
+    var block: []u8 = [0u8; 65536]
+    var h = heap(&block[0], 65536, null)
+    assist(&h)
+    assert_eq(markers(&h), 1)
+
+@test("fewer than two markers, a null hook or null slots mark on one thread")
+par_off()
+    var block: []u8 = [0u8; 65536]
+    var h = heap(&block[0], 65536, null)
+    var slots: []Marker = [marker(); 4]
+    mark_in_parallel(&h, &slots[0], 1, &hook_threads)
+    assert_eq(markers(&h), 1)
+    mark_in_parallel(&h, &slots[0], 4, null)
+    assert_eq(markers(&h), 1)
+    mark_in_parallel(&h, null, 4, &hook_threads)
+    assert_eq(markers(&h), 1)
+    mark_in_parallel(&h, &slots[0], 4, &hook_threads)
+    assert_eq(markers(&h), if PARALLEL then 4 else 1)
+    proots = []
+    collect(&h, &proots_of)
+    assert_eq(markers_joined(&h), if PARALLEL then 1 else 0, "an empty mark is finished by the collecting thread alone or by the first helper")
+    mark_in_parallel(&h, &slots[0], 0, &hook_threads)
+    pnew(&h, 0, 0)
+    pdead = [false]
+    collect(&h, &proots_of)
+    assert_eq(markers_joined(&h), 0, "back on one thread")
+    assert(pdead[0])
+    pdead = []
+
+// -- Counted values and weak slots ----------------------------------------------------------------
+
+private var pdrops: []int = []
+
+private struct PTracked
+    id: int
+
+impl Drop for PTracked
+    drop(self)
+        pdrops[usize(self.id)] += 1
+
+private struct PHolder
+    k: &PTracked
+    s: string
+    next: *u8
+    other: *u8
+
+private trace_pholder(p: *u8, h: *Heap)
+    val o: *PHolder = ptr_cast(p)
+    mark(h, o.next)
+    mark(h, o.other)
+
+private var pholder_kind: Kind = Kind(&trace_pholder, drop = &drop_as[PHolder])
+
+private var hroots: []*u8 = []
+
+private hroots_of(h: *Heap)
+    for p in hroots
+        mark(h, p)
+
+@test("counted values held by objects marked in parallel are dropped exactly when their owner dies")
+par_counted_fields()
+    val n: usize = 20000
+    parallel_heap(32 * 1048576, 4)
+    pdrops = [0; n]
+    var hs: []*PHolder = [null; n]
+    for i in 0..<n
+        hs[i] = make(&ph, &pholder_kind, PHolder(PTracked(int(i)), f"holder ${i} with a string too long for a word", null, null))
+    for i in 0..<n
+        hs[i].next = if i + 1 < n then ptr_cast(hs[i + 1]) else null
+        hs[i].other = ptr_cast(hs[usize(prandom() % u64(n))])
+    hroots = [ptr_cast(hs[0])]
+    for round in 0..<10
+        collect(&ph, &hroots_of)
+        assert_eq(live(&ph), n)
+        for i in 0..<n
+            assert_eq(pdrops[i], 0, "reachable: never dropped")
+    // Cut the list at the middle: the far half is reachable now only through random `other` links.
+    hs[n / 2].next = null
+    collect(&ph, &hroots_of)
+    var kept: usize = 0
+    for i in 0..<n
+        assert(pdrops[i] <= 1, "never dropped twice")
+        if pdrops[i] == 0
+            kept += 1
+            assert_eq(hs[i].k.id, int(i), "a survivor's counted field is intact")
+    assert_eq(live(&ph), kept)
+    hroots = []
+    collect(&ph, &hroots_of)
+    for i in 0..<n
+        assert_eq(pdrops[i], 1, "dropped once in all")
+    dispose(&ph)
+    pdrops = []
+
+private struct PWeak
+    target: *u8
+
+private trace_pweak(p: *u8, h: *Heap)
+    return
+
+private weaken_pweak(p: *u8, h: *Heap)
+    val w: *PWeak = ptr_cast(p)
+    if w.target != null && !is_live(h, w.target) then w.target = null
+
+private var pweak_kind: Kind = Kind(&trace_pweak, null, &weaken_pweak, null)
+
+@test("the weak pass after a parallel mark clears exactly the slots whose targets the markers left white")
+par_weak_after()
+    val n: usize = 2000
+    parallel_heap(16 * 1048576, 4)
+    pdead = [false; n]
+    var nodes: []*u8 = [null; n]
+    for i in 0..<n
+        nodes[i] = pnew(&ph, i, 1)
+    for i in 0..<n - 1
+        pkids(nodes[i])[0] = nodes[i + 1]
+    pkids(nodes[n - 1])[0] = null
+    var weaks: []*PWeak = [null; n]
+    for i in 0..<n
+        weaks[i] = ptr_cast(alloc(&ph, sizeof(PWeak), &pweak_kind))
+        weaks[i].target = nodes[i]
+    pkids(nodes[n / 2 - 1])[0] = null
+    proots = [null; n + 1]
+    proots[0] = nodes[0]
+    for i in 0..<n
+        proots[1 + i] = ptr_cast(weaks[i])
+    collect(&ph, &proots_of)
+    for i in 0..<n
+        assert_eq(weaks[i].target == null, i >= n / 2, f"weak slot ${i} cleared exactly when its target died")
+    proots = []
+    collect(&ph, &proots_of)
+    dispose(&ph)
+    pdead = []

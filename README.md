@@ -361,7 +361,7 @@ block — is still not a legal argument; the `checks` option traps on it.
 ## Checks
 
 ```hocon
-gc { git = "github.com/sysl-lang/gc", version = "0.5.0", options = { checks = true } }
+gc { git = "github.com/sysl-lang/gc", version = "0.6.0", options = { checks = true } }
 ```
 
 The `checks` option (default `false`) validates the heap as it runs and traps on the first fault:
@@ -467,7 +467,8 @@ type, so a `Kind` is written `var obj_kind: gc.Kind = ...`.
 
 ## What it is, exactly
 
-Mark and sweep. Stop the world. Non-moving. Free lists segregated by size class, splitting, and
+Mark and sweep. Stop the world, with the mark shared among as many threads as the client gives it.
+Non-moving. Free lists segregated by size class, splitting, and
 neighbours merged during the sweep. No generations and no write barrier.
 
 **Non-moving is what makes it easy to use, and it is not a consolation prize.** An object never
@@ -587,6 +588,15 @@ whether its own workload is paying for a search.
 Each of those is a thing to fix if it ever matters, and none of them is load-bearing on the
 interface.
 
+## Migrating from 0.5.x
+
+- Nothing is required: a heap marks on one thread until it is given markers. The floor is sysl
+  0.20.0.
+- **A client that stops several threads to collect** may give the heap `mark_in_parallel` and have
+  the stopped threads `assist` (see [Parallel marking](#parallel-marking)). Its tracers must then
+  write nothing shared but what `mark` writes.
+- The `Heap` grew by the markers' shared state: a few words and a pool of 32 segments.
+
 ## Migrating from 0.4.x
 
 - Nothing is required: `gc.Kind(&t, f, w, e)` still builds the same kind, `heap` still makes a heap of
@@ -618,7 +628,7 @@ The block a consumer writes:
 
 ```hocon
 dependencies {
-  gc { git = "github.com/sysl-lang/gc", version = "0.5.0" }
+  gc { git = "github.com/sysl-lang/gc", version = "0.6.0" }
 }
 ```
 
@@ -626,7 +636,8 @@ dependencies {
 
 A heap is one piece of shared state: its context, its counters, and its bins. A
 client that allocates from several threads serializes `alloc` with its own lock and stops the world
-for `collect`, which runs on one thread. The context is per heap, not per thread. Every counter —
+for `collect`, which runs on one thread — and marks on as many as it is given markers for (see
+[Parallel marking](#parallel-marking)). The context is per heap, not per thread. Every counter —
 `live`, `live_size`, `weak_objects`, `ephemeron_objects`, `alloc_steps` — is updated by the
 allocation, the retire or the sweep that changes it, so each is exact whenever no `alloc`, `claim`
 or `collect` is running **and no chunk is out**.
@@ -712,6 +723,94 @@ resume
 A client that never claims pays nothing: `alloc`, `alloc_raw`, `mark` and the sweep carry no chunk
 code on their paths.
 
+### Parallel marking
+
+On a large heap the mark is nearly all of a collection, and a client that stops eight threads to
+collect should not mark on one of them while seven wait. A heap given **markers** shares its mark
+among as many threads as join it:
+
+```sysl
+type Assist = *extern(@lets_out *Heap, usize) -> unit    // "bring up to n more threads to assist(h)"
+struct Marker                                             // one per marking thread, kept by the client
+marker() -> Marker
+mark_in_parallel(h: *Heap, slots: *Marker, n: usize, hook: Assist)
+assist(h: *Heap)                                          // join the mark running on h, if any
+markers(h: *Heap) -> usize
+markers_joined(h: *Heap) -> usize
+marker_traces(m: *Marker) -> usize
+const PARALLEL: bool
+```
+
+```sysl
+var slots: [8]gc.Marker = [gc.marker(); 8]
+
+wake_helpers(h: *gc.Heap, n: usize)     // the client's own parked threads each call gc.assist(&heap)
+    generation.add(1u64)
+
+gc.mark_in_parallel(&heap, &slots[0], 8, &wake_helpers)
+```
+
+and `collect` is called exactly as before. It greys the roots on the collecting thread, opens the
+mark, calls the hook with `n - 1`, assists itself, and returns once every thread that joined has
+left. Nothing else changes: roots, tracers, the weak passes, finalizers, `drop` and the sweep are as
+they were, and the weak passes and the sweep still run on the collecting thread.
+
+- **The hook may return at once or wait for its helpers.** A hook that signals parked threads and
+  returns lets the collecting thread mark beside them; one that starts threads on a `scope` and joins
+  them does the marking there. Either way `collect` waits for every marker that joined.
+- **`assist` is safe to over-call.** It answers at once when no mark is open, when the mark has
+  finished, when every slot is taken, and on a heap marking on one thread — so a helper that wakes
+  late, or a client that calls it from more threads than it asked for, costs a lock and nothing
+  more. It must be called while the world is stopped for that heap, and the world must not resume
+  before every call has returned. A hook that hands the heap to another thread reaches it through
+  the client's own storage, as a runtime's helpers already do; the `h` it is handed is borrowed.
+- **A tracer may run on any marking thread, beside others.** It is handed that marker's copy of the
+  heap and calls `mark` on it as before; `context` reads the same context. So a tracer may write
+  nothing shared but what `mark` writes, which is what a tracer does anyway.
+- **The markers spin while they wait for work**, so `n` should be at most the cores the collection
+  can have: on a stopped world, the core count.
+- **`n` below 2, a `null` hook or `null` slots** put the heap back to marking on one thread.
+  `markers_joined` says how many threads joined the last parallel mark (zero on one thread), and
+  `marker_traces` how many objects a marker traced in it.
+- **Where threads do not exist it compiles away.** `PARALLEL` is `true` on AArch64, x86 and Linux or
+  Android; elsewhere — a Cortex-M, a RISC-V microcontroller, wasm — `mark_in_parallel` changes
+  nothing, `assist` answers at once, `mark` carries no extra test, and not one atomic instruction is
+  compiled, so the package builds for every board it built for, a Cortex-M0+ with no atomics among
+  them.
+
+**How it works.** Each marker marks into its own copy of the heap: its own grey list, prefetch ring
+and counters, and the same blocks, kinds and context, which marking only reads. The one thing markers
+contend for is the mark bit, which a marker sets with an atomic or; whichever sees the bit go from
+clear to set pushes the object, so no object is traced twice and none is lost. Work moves through a
+pool of segments: a marker with more than one object waiting, while another is idle and the pool is
+empty, hands over half its list (at most 256), and an idle marker takes a whole segment — each a
+constant number of stores under a spin lock. Marking is over when every marker inside is idle and the
+pool is empty, decided under that lock. A single long chain gives one marker all the work while the
+others wait, which is no slower than marking alone.
+
+**What it costs**, from `bench/parallel` (`sysl build --release -O2 --lib ../.. .` there): a heap
+shaped like a server's — 4,096 connections of requests, each request a record, a string, a vector
+and its array of four leaves and a header array of four more — shuffled among garbage, best of ten
+collections over three runs, on an 18-core M-series Mac (six performance cores) that other jobs were
+loading. The helpers are a pool parked on a counter the hook bumps, as a runtime's stopped threads
+are. "Collect" is the whole collection of a heap with no weak object, sweep included:
+
+| markers | 25 MB, 483,329 objects: mark | collect | 100 MB, 1,921,025 objects: mark | collect |
+|---|---|---|---|---|
+| 1 | 3.0 ms | 4.4 ms | 12.9 ms | 20.0 ms |
+| 2 | 2.0 ms | 3.7 ms | 7.9 ms | 13.4 ms |
+| 4 | 2.2 ms | 2.9 ms | 4.8 ms | 11.5 ms |
+| 8 | 1.5 ms | 2.7 ms | 3.1 ms | 8.8 ms |
+
+The mark scales with markers once it is long enough to be worth waking them for: at 100 MB eight
+markers mark four times as fast. At 25 MB a mark of 3 ms is close to what it takes a parked thread to
+notice it is wanted, and on a loaded machine some helpers arrive after the end. What does not scale
+is the sweep, which is now most of a large collection.
+
+On one thread the mark is the 0.5 mark: `bench/mark` built against 0.5.0 and against this measures
+the same (best of ten, three runs each: 4,000,001 shuffled objects 52.8–57.6 ms against 53.2–61.1 ms;
+80,001 in cache 257–282 µs against 263–293 µs).
+
 ## Giving pages back
 
 A sweep puts free runs back on the free lists, but without help the pages under them stay
@@ -762,6 +861,7 @@ release to, and the package still asks for no operating system: the `mmap` belon
 sysl test .
 sysl test . --option checks=true
 SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .
+SYSL_EXTRA_CFLAGS="-fsanitize=thread -g" sysl test . --file parallel_tests.sysl
 (cd leaks && SYSL_COUNT_ALLOCS=1 sysl run .)
 (cd board && sysl build-c . --target thumb-freestanding-softfp)
 ```
@@ -822,3 +922,15 @@ worklist runs dry, ten of the other eleven fail; with `is_live` not emptying it 
 asks about its own mark fails; with `dispose` leaving it full, a mark parked before `dispose` keeps an
 object allocated after it; and with the drain after an ephemeron pass that answered `false` dropped,
 that pass's mark is still parked after the collection.
+
+The parallel tests (`parallel_tests.sysl`) mark with 2, 4 and 8 markers, with helpers started on a
+scope the hook joins and with helpers left running that join the collecting thread late, and check
+every node against the same kind of reachability walk: random graphs collected twenty times over,
+graphs smaller than the ring, more roots than the pool has segments, 64 hubs racing for 4,000 shared
+leaves two hundred times over, a 300,000-deep chain no second marker can help with, one object
+holding 200,000 others (which must end up traced by more than one marker), a wide tree, an empty
+heap, helpers beyond the slots, counted fields dropped exactly when their owner dies, and the weak
+pass after a parallel mark. They are checked the same way: with the mark bit set by a plain
+read-modify-write instead of an atomic or, five fail — objects traced twice, and a counted-field
+test whose grey list the double push corrupted; with the end declared without waiting for the pool,
+eleven fail. ThreadSanitizer reports nothing on them.

@@ -9,6 +9,11 @@ import sysl.raw.ptr_cast
 // nothing and never faults, and on a processor with no prefetch instruction it is nothing at all.
 import sysl.hint.{prefetch, Access, Locality}
 
+// For parallel marking: a lock the markers share and the hint their waits spin on. `sysl.sync` asks
+// for no capability -- it is atomic instructions and nothing else -- so `requires {}` stays exact, and
+// a heap that never marks in parallel never executes any of it.
+import sysl.sync.{SpinLock, spin_hint, Relaxed, Acquire, SeqCst}
+
 // A tracing garbage collector over storage the caller supplies.
 //
 // Reference counting cannot free a cycle, and a language with objects that point at each other
@@ -337,6 +342,29 @@ struct Heap
     private nblocks: usize
     private total: usize
     private largest: usize
+
+    // Parallel marking -- see `mark_in_parallel`. In a heap: the markers' slots and how many, the hook
+    // that wakes helpers, and the shared state of the mark running now. In a marker's copy of the heap
+    // (`Marker.heap`): `main` is the heap it marks for, and `held` is the length of its own grey list.
+    // `main` is `null` in a heap itself, which is the one test `shade` makes to tell the two apart.
+    private main: *Heap
+    private held: usize
+    private slots: *Marker
+    private nslots: usize
+    private assist_hook: Assist
+
+    // The state a mark shares, all under `lock` except where read with an atomic load by a marker
+    // waiting for work: whether a mark is open to helpers and whether it has finished, how many
+    // markers have joined, how many have left, how many of those still inside have no work, and the
+    // pool of grey segments a marker with work to spare has handed over.
+    private lock: SpinLock
+    private open: bool
+    private done: usize
+    private joined: usize
+    private inside: usize
+    private idle: usize
+    private nsegs: usize
+    private segs: [SEGS]Segment
 
 // How many marks a header's read waits behind its prefetch. `ring_at` is a `u4` so that it indexes the
 // ring with no bounds check and wraps on its own. Module-visible so that `mark_tests.sysl` can build
@@ -720,7 +748,8 @@ private header_of(p: *u8) -> *Header = ptr_cast(usize(p) - sizeof(Header))
 heap(base: *u8, cap: usize, ctx: *u8) -> Heap
     val lead = lead_of(usize(base))
     val room = room_of(cap, lead)
-    Heap(Region(&base[lead], room, 0, null), ctx, [null; NBINS], null, 0, 0, 0, 0u64, 0u64, 0, 0, 0, 0, 0, chunk_length(room), 0, 0, [null; RING], null, 0, 0, null, 1, room, room)
+    Heap(Region(&base[lead], room, 0, null), ctx, [null; NBINS], null, 0, 0, 0, 0u64, 0u64, 0, 0, 0, 0, 0, chunk_length(room), 0, 0, [null; RING], null, 0, 0, null, 1, room, room,
+         null, 0, null, 0, null, SpinLock(0), false, 0, 0, 0, 0, 0, [Segment(null, null, 0); SEGS])
 
 // How far into a block at address `a` its first header goes, so that the payload after it lands on
 // a 16-byte boundary: less than a grain.
@@ -1344,8 +1373,19 @@ mark(h: *Heap, p: *u8)
 
 // Mark one object whose header is to be read now, and put it on the worklist if this is the edge where
 // `MARKED` is set.
+//
+// **In a marker's copy of the heap the mark bit is set atomically** (`shade_shared`), so that of two
+// markers reaching one object at once exactly one sees the edge and pushes it. A heap itself marks
+// with a plain store: only one thread is marking. Telling the two apart is one load of a word of the
+// heap the mark has just read beside it. On a machine with no parallel marking (see `PARALLEL`) the
+// test is not compiled at all.
 @inline
 private shade(h: *Heap, o: *Header)
+#if aarch64 || x86_64 || x86 || linux || android
+    if h.main != null
+        shade_shared(h, o)
+        return
+#endif
     val w = o.word
     if w & MARKED != 0 then return
     o.word = w | MARKED
@@ -1398,6 +1438,268 @@ private drain(h: *Heap)
             o.kind.trace(payload_of(o), h)
         settle(h)
         if h.graylist == null then return
+
+// ## Marking in parallel
+//
+// **A collection marks on one thread unless the heap is given markers**, and then the mark is shared
+// by as many threads as join it. The roots are still greyed on the collecting thread; what is shared
+// is the drain, which on a large heap is nearly all of a collection's time.
+//
+// Each marker marks into a copy of the heap of its own (`Marker.heap`): its own grey list, its own
+// prefetch ring and its own counters, and the same blocks, kinds and context, which marking only
+// reads. A tracer is handed that copy and calls `mark` on it exactly as it would on the heap, so no
+// client code changes. The one thing markers contend for is the mark bit, which a copy sets with an
+// atomic or; whichever marker sees the bit go from clear to set pushes the object, so no object is
+// traced twice and none is lost.
+//
+// **Work moves through a pool of segments**, each a run of a marker's grey list. A marker that has
+// more than one object waiting while another marker is idle and the pool is empty hands over half
+// its list (at most `SHARE_MAX`), and an idle marker takes a whole segment. Both are a constant number
+// of stores under a spin lock -- a segment is its first and last object and how many lie between, so
+// neither side walks a list it does not already have in its cache while holding the lock. With every
+// slot of the pool in use a handed-over segment is spliced onto the top one, so the pool never fills.
+//
+// **Marking is over when every marker inside is idle and the pool is empty**, which a marker decides
+// under the lock: an idle marker holds no work, and only a marker with work can add to the pool, so
+// nothing can make more. A long chain gives one marker all the work and the rest wait, which is no
+// slower than marking alone; a marker that joins after the end leaves at once.
+
+// **Whether this build can mark in parallel**: on a processor whose every core has atomic
+// read-modify-write instructions and a system that runs threads -- AArch64, x86, and Linux or Android
+// on anything. Elsewhere (a Cortex-M0+, a RISC-V microcontroller, wasm) `mark_in_parallel` changes
+// nothing, `assist` answers at once, and not one atomic instruction is compiled, so the package still
+// builds for every board it built for.
+#if aarch64 || x86_64 || x86 || linux || android
+const PARALLEL: bool = true
+#else
+const PARALLEL: bool = false
+#endif
+
+// What a heap marking in parallel asks its client for: make up to `n` more threads call `assist(h)`
+// now. The hook may return at once and let them run, or wait for them; either way the collecting
+// thread assists too, and `collect` returns only once every thread that joined the mark has left it.
+type Assist = *extern(@lets_out *Heap, usize) -> unit
+
+// How many segments the pool holds before a handed-over segment is spliced onto the top one, and the
+// most objects a marker hands over at once. Module-visible so that the tests can build graphs either
+// side of them.
+private[gc] const SEGS: usize = 32
+private[gc] const SHARE_MAX: usize = 256
+
+// The roots are split into segments this long, so that markers have something to take at once.
+private const ROOT_SEG: usize = 64
+
+// A run of grey objects linked through their headers, `first` to `last`, `count` of them, the last
+// one's link `null`.
+private struct Segment
+    first: *Header
+    last: *Header
+    count: usize
+
+// One marking thread's state: a copy of the heap it marks into. One per marker, kept by the client --
+// an array of `n` of them for `mark_in_parallel`. Its contents are the heap's business between
+// collections.
+struct Marker
+    private heap: Heap
+
+// A marker slot, for filling the array `mark_in_parallel` is handed.
+marker() -> Marker = Marker(heap(null, 0, null))
+
+// Mark with up to `n` threads: the collecting thread and as many as `hook` brings to `assist`.
+// `slots` is the address of `n` markers (`marker()`), which must outlive the heap or the next call
+// here. `n` below 2, a `null` hook or `null` slots puts the heap back to marking on one thread.
+//
+// **Nothing else changes for a client**: roots, tracers, the weak passes, finalizers and the sweep
+// are as they were; the sweep and the weak passes still run on the collecting thread. A tracer may
+// now run on any thread that assists, at the same time as others, so it may write nothing shared
+// but what `mark` writes -- reading its object and calling `mark` is all a tracer does anyway.
+//
+// **The markers spin while they wait for work**, so `n` should not exceed the cores the client can
+// give the collection: on a stopped world, the number of cores.
+mark_in_parallel(h: *Heap, slots: *Marker, n: usize, hook: Assist)
+    val on = PARALLEL && n > 1 && slots != null && hook != null
+    h.slots = if on then slots else null
+    h.nslots = if on then n else 0
+    h.assist_hook = if on then hook else null
+    h.joined = 0
+
+// How many threads may mark a collection of this heap: what `mark_in_parallel` was given, or 1.
+markers(h: *Heap) -> usize = if h.nslots > 1 then h.nslots else 1
+
+// How many threads joined the last parallel mark of this heap, the collecting thread among them; zero
+// for a heap that marks on one thread.
+markers_joined(h: *Heap) -> usize = h.joined
+
+// How many objects this marker traced in the last collection it joined.
+marker_traces(m: *Marker) -> usize = m.heap.traced
+
+private slot_at(h: *Heap, i: usize) -> *Marker = ptr_cast(usize(h.slots) + i * sizeof(Marker))
+
+// Join the mark running on `h`, if one is open and a slot is free, and return when marking has
+// finished. Answers at once otherwise -- a mark that has ended, a heap marking on one thread, every
+// slot taken -- so a client may call it from more threads than it asked for, or late, at no risk. It
+// must be called while the world is stopped for `h`'s collection, and the world must not resume
+// before every call has returned.
+assist(h: *Heap)
+#if aarch64 || x86_64 || x86 || linux || android
+    if h.main != null then return
+    h.lock.lock()
+    if !h.open || atomic_load(&h.done, Relaxed) != 0 || h.joined >= h.nslots
+        h.lock.unlock()
+        return
+    val m: *Heap = &slot_at(h, h.joined).heap
+    h.joined += 1
+    atomic_add(&h.inside, 1usize, Relaxed)
+    h.lock.unlock()
+
+    run_marker(h, m)
+    atomic_sub(&h.inside, 1usize, SeqCst)
+#else
+    return
+#endif
+
+#if aarch64 || x86_64 || x86 || linux || android
+
+// Set an object's mark bit from a marker, and push it on that marker's list if this marker set it.
+@inline
+private shade_shared(m: *Heap, o: *Header)
+    if atomic_load(&o.word, Relaxed) & MARKED != 0 then return
+    if atomic_or(&o.word, MARKED, Relaxed) & MARKED != 0 then return
+    o.next = m.graylist
+    m.graylist = o
+    m.held += 1
+
+// One marker's whole part in a mark: drain its own list, then wait for a segment or for the end.
+private run_marker(h: *Heap, m: *Heap)
+    loop
+        drain_shared(h, m)
+        h.lock.lock()
+        atomic_add(&h.idle, 1usize, Relaxed)
+        h.lock.unlock()
+
+        loop
+            if atomic_load(&h.done, Acquire) != 0 then return
+            if atomic_load(&h.nsegs, Relaxed) != 0 || atomic_load(&h.idle, Relaxed) == atomic_load(&h.inside, Relaxed)
+                h.lock.lock()
+                if h.nsegs != 0
+                    val s = h.segs[h.nsegs - 1]
+                    atomic_store(&h.nsegs, h.nsegs - 1, Relaxed)
+                    atomic_sub(&h.idle, 1usize, Relaxed)
+                    h.lock.unlock()
+                    m.graylist = s.first
+                    m.held = s.count
+                    break
+                // `inside` is read atomically even under the lock: a marker that saw the end
+                // leaves without taking it.
+                if atomic_load(&h.idle, Relaxed) == atomic_load(&h.inside, Relaxed)
+                    atomic_store(&h.done, 1usize, SeqCst)
+                    h.lock.unlock()
+                    return
+                h.lock.unlock()
+            spin_hint()
+end run_marker
+
+// `drain` for a marker, handing half its list to the pool whenever another marker is idle and the
+// pool is empty.
+private drain_shared(h: *Heap, m: *Heap)
+    loop
+        while m.graylist != null
+            val o = m.graylist
+            val next = o.next
+            m.graylist = next
+            m.held -= 1
+            prefetch(next, Read, High)
+            m.traced += 1
+            o.kind.trace(payload_of(o), m)
+            if m.held > 1 && atomic_load(&h.idle, Relaxed) != 0 && atomic_load(&h.nsegs, Relaxed) == 0
+                share(h, m)
+        settle(m)
+        if m.graylist == null then return
+
+// Hand the first half of a marker's list (at most `SHARE_MAX`) to the pool.
+private share(h: *Heap, m: *Heap)
+    val k = if m.held / 2 > SHARE_MAX then SHARE_MAX else m.held / 2
+    val first = m.graylist
+    var last = first
+    for _ in 1..<k
+        last = last.next
+    m.graylist = last.next
+    last.next = null
+    m.held -= k
+    h.lock.lock()
+    push_segment(h, Segment(first, last, k))
+    h.lock.unlock()
+
+// Put a segment in the pool, splicing it onto the top one when every slot is in use. Under the lock,
+// or before the mark opens.
+private push_segment(h: *Heap, s: Segment)
+    if h.nsegs < SEGS
+        h.segs[h.nsegs] = s
+        atomic_store(&h.nsegs, h.nsegs + 1, Relaxed)
+    else
+        val top = &h.segs[SEGS - 1]
+        s.last.next = top.first
+        top.first = s.first
+        top.count += s.count
+
+// The drain of a collection marking in parallel: copy the heap into every slot, split what the roots
+// greyed into segments, open the mark, call the hook, assist, and wait for every marker to leave.
+//
+// **Each marker's copy holds `h` in its `main`, in the client's slots, and only until this returns**:
+// every marker has left before the wait below ends, and a copy's `main` is not read again until the
+// next parallel mark writes it afresh. That is the promise `@scoped(h)` makes.
+@scoped(h)
+private mark_shared(h: *Heap)
+    settle(h)
+
+    for i in 0..<h.nslots
+        val m: *Heap = &slot_at(h, i).heap
+        *m = *h
+        m.main = h
+        m.graylist = null
+        m.held = 0
+        m.traced = 0
+        m.foreign = 0
+
+    atomic_store(&h.nsegs, 0usize, Relaxed)
+    var o = h.graylist
+    h.graylist = null
+    while o != null
+        val first = o
+        var count: usize = 1
+        while count < ROOT_SEG && o.next != null
+            o = o.next
+            count += 1
+        val next = o.next
+        o.next = null
+        push_segment(h, Segment(first, o, count))
+        o = next
+
+    h.joined = 0
+    atomic_store(&h.inside, 0usize, Relaxed)
+    atomic_store(&h.idle, 0usize, Relaxed)
+    atomic_store(&h.done, 0usize, Relaxed)
+    h.lock.lock()
+    h.open = true
+    h.lock.unlock()
+
+    h.assist_hook(h, h.nslots - 1)
+    assist(h)
+    while atomic_load(&h.inside, Acquire) != 0
+        spin_hint()
+
+    h.lock.lock()
+    h.open = false
+    h.lock.unlock()
+
+    for i in 0..<h.joined
+        val m: *Heap = &slot_at(h, i).heap
+        h.traced += m.traced
+        h.foreign += m.foreign
+    if option_checks
+        if h.nsegs != 0 then trap()
+end mark_shared
+#endif
 
 // What `checks` asks of every pointer into the arena handed to `mark` or `is_live`: that it is the
 // payload of a live object of this heap. Each failure is a trap, at the mark that was handed the bad
@@ -1493,7 +1795,11 @@ collect(h: *Heap, roots: Roots)
     if h.chunks != 0 then trap()
 
     roots(h)
+#if aarch64 || x86_64 || x86 || linux || android
+    if h.nslots > 1 then mark_shared(h) else drain(h)
+#else
     drain(h)
+#endif
 
     var changed = h.ephemerals > 0
     while changed

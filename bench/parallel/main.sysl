@@ -1,0 +1,6 @@
+import pgraph
+
+// About 25 MB live in about 480,000 objects shaped like a server's -- 4,096 connections of nine
+// requests each -- shuffled among garbage, marked by 1, 2, 4 and 8 threads; then four times that.
+pgraph.run(4096, 9, 10)
+pgraph.run(4096, 36, 10)
