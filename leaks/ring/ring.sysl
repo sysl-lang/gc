@@ -14,7 +14,7 @@ struct Leaf
 
 impl Drop for Leaf
     drop(self)
-        if self.n < 0 then print("a leaf with a negative id")
+        if self.n < 0 then println("a leaf with a negative id")
 
 struct Holder
     leaf: &Leaf
@@ -62,11 +62,11 @@ run(dropping: bool)
 
     root = ptr_cast(first)
     gc.collect(&h, &roots)
-    print("blocks", gc.blocks(&h), "live", gc.live(&h))
+    println("blocks", gc.blocks(&h), "live", gc.live(&h))
 
     root = null
     gc.collect(&h, &roots)
-    print("live", gc.live(&h))
+    println("live", gc.live(&h))
 
     gc.dispose(&h)
     pool = []
