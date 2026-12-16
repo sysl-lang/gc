@@ -347,12 +347,14 @@ struct Heap
     // that wakes helpers, and the shared state of the mark running now. In a marker's copy of the heap
     // (`Marker.heap`): `main` is the heap it marks for, `held` is the length of its own grey list,
     // `shared_at` is what `traced` was when it last handed work over or took some, and `shares` is how
-    // many segments it has handed over in this mark. `main` is `null` in a heap itself, which is the
-    // one test `shade` makes to tell the two apart.
+    // many segments it has handed over in this mark, and `alone` whether it is the one marker holding
+    // work (see `drain_shared`). `main` is `null` in a heap itself, which is the one test `shade`
+    // makes to tell the two apart.
     private main: *Heap
     private held: usize
     private shared_at: usize
     private shares: usize
+    private alone: bool
     private slots: *Marker
     private nslots: usize
     private assist_hook: Assist
@@ -753,7 +755,7 @@ heap(base: *u8, cap: usize, ctx: *u8) -> Heap
     val lead = lead_of(usize(base))
     val room = room_of(cap, lead)
     Heap(Region(&base[lead], room, 0, null), ctx, [null; NBINS], null, 0, 0, 0, 0u64, 0u64, 0, 0, 0, 0, 0, chunk_length(room), 0, 0, [null; RING], null, 0, 0, null, 1, room, room,
-         null, 0, 0, 0, null, 0, null, SpinLock(0), false, 0, 0, 0, 0, 0, [Segment(null, null, 0); SEGS])
+         null, 0, 0, 0, false, null, 0, null, SpinLock(0), false, 0, 0, 0, 0, 0, [Segment(null, null, 0); SEGS])
 
 // How far into a block at address `a` its first header goes, so that the payload after it lands on
 // a 16-byte boundary: less than a grain.
@@ -1379,7 +1381,8 @@ mark(h: *Heap, p: *u8)
 // `MARKED` is set.
 //
 // **In a marker's copy of the heap the mark bit is set atomically** (`shade_shared`), so that of two
-// markers reaching one object at once exactly one sees the edge and pushes it. A heap itself marks
+// markers reaching one object at once exactly one sees the edge and pushes it (a marker holding the
+// only work uses a plain store; see "Marking in parallel"). A heap itself marks
 // with a plain store: only one thread is marking. Telling the two apart is one load of a word of the
 // heap the mark has just read beside it. On a machine with no parallel marking (see `PARALLEL`) the
 // test is not compiled at all.
@@ -1457,16 +1460,26 @@ private drain(h: *Heap)
 // traced twice and none is lost.
 //
 // **Work moves through a pool of segments**, each a run of a marker's grey list. A marker that has
-// more than one object waiting while another marker is idle and the pool is empty hands over half
-// its list (at most `SHARE_MAX`), and an idle marker takes a whole segment. Both are a constant number
-// of stores under a spin lock -- a segment is its first and last object and how many lie between, so
+// held enough work for long enough (`share_due`) while another marker is idle and the pool is empty
+// hands over half its list (at most `SHARE_MAX`), and an idle marker takes a whole segment. Both
+// are a constant number of stores under a spin lock -- a segment is its first and last object and how many lie between, so
 // neither side walks a list it does not already have in its cache while holding the lock. With every
 // slot of the pool in use a handed-over segment is spliced onto the top one, so the pool never fills.
 //
 // **Marking is over when every marker inside is idle and the pool is empty**, which a marker decides
 // under the lock: an idle marker holds no work, and only a marker with work can add to the pool, so
-// nothing can make more. A long chain gives one marker all the work and the rest wait, which is no
-// slower than marking alone; a marker that joins after the end leaves at once.
+// nothing can make more. A marker that joins after the end leaves at once.
+//
+// **A marker holding the only work marks with plain stores** (`Heap.alone`): when the pool is empty
+// and every other marker inside is idle, no other marker can set a mark bit until this one hands
+// work over, so the atomic or buys nothing. The marker confirms it under the lock -- which also
+// makes every mark the idle markers set visible to it -- and stays alone until it shares.
+//
+// **A long chain is marked by one marker at a time**: a list of lists (2.2M objects) marks in about
+// 1.2 to 1.3 times its one-thread time with 2 to 8 markers, where handing over on every few objects
+// made it 3 to 14 times; what is left is the parallel path's own bookkeeping per object (about a
+// tenth) and a hand-over every eight thousand or so objects. A wide heap and a balanced tree still
+// mark 4 to 5 times faster with 8.
 
 // **Whether this build can mark in parallel**: on a processor whose every core has atomic
 // read-modify-write instructions and a system that runs threads -- AArch64, x86, and Linux or Android
@@ -1489,7 +1502,7 @@ type Assist = *extern(@lets_out *Heap, usize) -> unit
 // Module-visible so that the tests can build graphs either side of them.
 private[gc] const SEGS: usize = 32
 private[gc] const SHARE_MAX: usize = 256
-private[gc] const SHARE_WORK: u64 = 4096
+private[gc] const SHARE_WORK: u64 = 16384
 
 // Whether a marker holding `held` grey objects, having traced `since` objects since it last handed
 // work over or took some, may hand work over now (another marker being idle and the pool empty).
@@ -1499,12 +1512,18 @@ private[gc] const SHARE_WORK: u64 = 4096
 // grey object is worth is not known until it is traced. What is known is how many a marker holds and
 // how long it has gone on holding them, and the product of the two must reach `SHARE_WORK`: a marker
 // that has just greyed a wide object's thousand children shares at once; one that holds two -- the
-// next cell of a list and the head of the list in it -- shares once per couple of thousand objects
-// traced, so a chain is marked by one marker at a time and the hand-overs cost it next to nothing; a
-// balanced tree, where a marker holds one sibling per level, shares every few hundred. One object
-// held is never shared: the marker would have to wait for it back.
+// next cell of a list and the head of the list in it -- shares once per eight thousand objects
+// traced, so a chain is marked by one marker at a time; a balanced tree, where a marker holds one
+// sibling per level, shares every several hundred. One object held is never shared: the marker
+// would have to wait for it back. 16384 was measured against 1024 and 4096: the wide heap and the
+// tree scale alike under all three, and the chain is fastest with the largest. Each factor is held
+// to `SHARE_WORK` before multiplying, which answers the same and cannot overflow.
 @inline
-private[gc] share_due(held: usize, since: usize) -> bool = held > 1 && u64(held) * u64(since) >= SHARE_WORK
+private[gc] share_due(held: usize, since: usize) -> bool
+    if held <= 1 then return false
+    val a = if u64(held) < SHARE_WORK then u64(held) else SHARE_WORK
+    val b = if u64(since) < SHARE_WORK then u64(since) else SHARE_WORK
+    a * b >= SHARE_WORK
 
 // How many of `held` grey objects a hand-over carries: half, and at most `SHARE_MAX`.
 private[gc] share_count(held: usize) -> usize = if held / 2 > SHARE_MAX then SHARE_MAX else held / 2
@@ -1586,11 +1605,16 @@ assist(h: *Heap)
 
 #if aarch64 || x86_64 || x86 || linux || android
 
-// Set an object's mark bit from a marker, and push it on that marker's list if this marker set it.
+// Set an object's mark bit from a marker, and push it on that marker's list if this marker set it:
+// with an atomic or, or with a plain store while the marker is `alone`.
 @inline
 private shade_shared(m: *Heap, o: *Header)
-    if atomic_load(&o.word, Relaxed) & MARKED != 0 then return
-    if atomic_or(&o.word, MARKED, Relaxed) & MARKED != 0 then return
+    val w = atomic_load(&o.word, Relaxed)
+    if w & MARKED != 0 then return
+    if m.alone
+        o.word = w | MARKED
+    else if atomic_or(&o.word, MARKED, Relaxed) & MARKED != 0
+        return
     o.next = m.graylist
     m.graylist = o
     m.held += 1
@@ -1615,6 +1639,7 @@ private run_marker(h: *Heap, m: *Heap)
                     m.graylist = s.first
                     m.held = s.count
                     m.shared_at = m.traced
+                    m.alone = false
                     break
                 // `inside` is read atomically even under the lock: a marker that saw the end
                 // leaves without taking it.
@@ -1626,8 +1651,9 @@ private run_marker(h: *Heap, m: *Heap)
             spin_hint()
 end run_marker
 
-// `drain` for a marker, handing half its list to the pool whenever another marker is idle and the
-// pool is empty.
+// `drain` for a marker, handing half its list to the pool whenever `share_due` and another marker is
+// idle and the pool is empty. While not `alone` it looks, with three loads, for the moment it is; the
+// lock confirms it.
 private drain_shared(h: *Heap, m: *Heap)
     loop
         while m.graylist != null
@@ -1637,6 +1663,10 @@ private drain_shared(h: *Heap, m: *Heap)
             m.held -= 1
             prefetch(next, Read, High)
             m.traced += 1
+            if !m.alone && atomic_load(&h.nsegs, Relaxed) == 0 && atomic_load(&h.idle, Relaxed) + 1 == atomic_load(&h.inside, Relaxed)
+                h.lock.lock()
+                m.alone = h.nsegs == 0 && atomic_load(&h.idle, Relaxed) + 1 == atomic_load(&h.inside, Relaxed)
+                h.lock.unlock()
             o.kind.trace(payload_of(o), m)
             if share_due(m.held, m.traced - m.shared_at) && atomic_load(&h.idle, Relaxed) != 0 && atomic_load(&h.nsegs, Relaxed) == 0
                 share(h, m)
@@ -1648,6 +1678,7 @@ private share(h: *Heap, m: *Heap)
     val k = share_count(m.held)
     m.shared_at = m.traced
     m.shares += 1
+    m.alone = false
     val first = m.graylist
     var last = first
     for _ in 1..<k
@@ -1689,6 +1720,7 @@ private mark_shared(h: *Heap)
         m.held = 0
         m.shared_at = 0
         m.shares = 0
+        m.alone = false
         m.traced = 0
         m.foreign = 0
 

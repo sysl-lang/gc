@@ -231,9 +231,78 @@ par_deep_chain()
     proots = [nodes[0]]
     var alive: []bool = [true; depth]
     assert_eq(pcollect(nodes, &alive, "deep chain"), depth)
+    assert_eq(shares_in_last_mark(), 0, "a marker never holds two of a chain's nodes, so it never hands one over")
     pkids(nodes[depth / 2])[0] = null
     assert_eq(pcollect(nodes, &alive, "cut chain"), depth / 2 + 1)
+    assert_eq(shares_in_last_mark(), 0, "nor when the chain is cut")
     finish_graph()
+
+private shares_in_last_mark() -> usize
+    var n: usize = 0
+    for i in 0..<markers_joined(&ph)
+        n += marker_shares(&pslots[i])
+    n
+
+// A list of lists -- `cells` spine nodes, each holding the next and the head of a list of `per` --
+// is what a program's `List[List[int]]` is: a marker holds two or three objects, never more, and
+// handing one over gains nothing.
+@test("a list of lists marked by 8 markers keeps every cell, frees what is cut off, and is handed over rarely")
+par_list_of_lists()
+    val cells: usize = 20000
+    val per: usize = 10
+    val n = cells * (per + 1)
+    parallel_heap(64 * 1048576, 8)
+    pdead = [false; n]
+    var nodes: []*u8 = [null; n]
+    for c in 0..<cells
+        val spine = c * (per + 1)
+        nodes[spine] = pnew(&ph, spine, 2)
+        for k in 0..<per
+            nodes[spine + 1 + k] = pnew(&ph, spine + 1 + k, 1)
+    for c in 0..<cells
+        val spine = c * (per + 1)
+        pkids(nodes[spine])[0] = nodes[spine + 1]
+        pkids(nodes[spine])[1] = if c + 1 < cells then nodes[spine + per + 1] else null
+        for k in 0..<per
+            pkids(nodes[spine + 1 + k])[0] = if k + 1 < per then nodes[spine + 2 + k] else null
+    proots = [nodes[0]]
+    var alive: []bool = [true; n]
+    for round in 0..<10
+        assert_eq(pcollect(nodes, &alive, "list of lists"), n)
+        // Handing over on every few objects, as 0.6.0 did, is tens of thousands here.
+        assert(shares_in_last_mark() <= n / 1000, f"hand-overs are rare: ${shares_in_last_mark()}")
+    pkids(nodes[(cells / 2) * (per + 1)])[1] = null
+    assert_eq(pcollect(nodes, &alive, "cut list of lists"), (cells / 2 + 1) * (per + 1))
+    finish_graph()
+
+@test("share_due: one object held is never shared, and held times traced must reach SHARE_WORK")
+par_share_due()
+    val w = usize(SHARE_WORK)
+    assert(!share_due(0, 0))
+    assert(!share_due(0, w * 4))
+    assert(!share_due(1, w * 4), "one held is never shared, however long it has waited")
+    assert(!share_due(2, w / 2 - 1))
+    assert(share_due(2, w / 2))
+    assert(!share_due(4, w / 4 - 1), "a product of SHARE_WORK - 4 is not enough")
+    assert(!share_due(w - 1, 1), "nor is SHARE_WORK - 1")
+    assert(share_due(w, 1), "SHARE_WORK is")
+    assert(!share_due(w * 1000, 0), "nothing traced since the last share: not yet, however much is held")
+    assert(share_due(w * 1000, 1))
+    val top = ~usize(0)
+    assert(share_due(top, top), "the product cannot overflow")
+    assert(share_due(2, top))
+    assert(!share_due(top, 0))
+
+@test("share_count: half of what is held, at most SHARE_MAX")
+par_share_count()
+    assert_eq(share_count(0), 0)
+    assert_eq(share_count(1), 0)
+    assert_eq(share_count(2), 1)
+    assert_eq(share_count(3), 1)
+    assert_eq(share_count(2 * SHARE_MAX - 1), SHARE_MAX - 1)
+    assert_eq(share_count(2 * SHARE_MAX), SHARE_MAX)
+    assert_eq(share_count(2 * SHARE_MAX + 2), SHARE_MAX)
+    assert_eq(share_count(~usize(0)), SHARE_MAX)
 
 @test("one huge object holding every other node is shared out among the markers and marked completely")
 par_one_huge_object()
@@ -258,6 +327,7 @@ par_one_huge_object()
             if marker_traces(&pslots[i]) > 0 then working += 1
         if working > most then most = working
     assert(most >= 2, "the one object's children were shared out: more than one marker traced some")
+    assert(shares_in_last_mark() > 0, "by hand-overs: held at once, a wide object's children are due at once")
     finish_graph()
 
 @test("a wide tree -- one root, a thousand children, each with a hundred leaves -- is marked completely")

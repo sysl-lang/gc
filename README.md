@@ -738,6 +738,7 @@ assist(h: *Heap)                                          // join the mark runni
 markers(h: *Heap) -> usize
 markers_joined(h: *Heap) -> usize
 marker_traces(m: *Marker) -> usize
+marker_shares(m: *Marker) -> usize
 const PARALLEL: bool
 ```
 
@@ -771,7 +772,8 @@ they were, and the weak passes and the sweep still run on the collecting thread.
   can have: on a stopped world, the core count.
 - **`n` below 2, a `null` hook or `null` slots** put the heap back to marking on one thread.
   `markers_joined` says how many threads joined the last parallel mark (zero on one thread), and
-  `marker_traces` how many objects a marker traced in it.
+  `marker_traces` how many objects a marker traced in it, and `marker_shares` how many runs of
+  grey objects it handed to idle markers.
 - **Where threads do not exist it compiles away.** `PARALLEL` is `true` on AArch64, x86 and Linux or
   Android; elsewhere — a Cortex-M, a RISC-V microcontroller, wasm — `mark_in_parallel` changes
   nothing, `assist` answers at once, `mark` carries no extra test, and not one atomic instruction is
@@ -781,12 +783,21 @@ they were, and the weak passes and the sweep still run on the collecting thread.
 **How it works.** Each marker marks into its own copy of the heap: its own grey list, prefetch ring
 and counters, and the same blocks, kinds and context, which marking only reads. The one thing markers
 contend for is the mark bit, which a marker sets with an atomic or; whichever sees the bit go from
-clear to set pushes the object, so no object is traced twice and none is lost. Work moves through a
-pool of segments: a marker with more than one object waiting, while another is idle and the pool is
-empty, hands over half its list (at most 256), and an idle marker takes a whole segment — each a
-constant number of stores under a spin lock. Marking is over when every marker inside is idle and the
-pool is empty, decided under that lock. A single long chain gives one marker all the work while the
-others wait, which is no slower than marking alone.
+clear to set pushes the object, so no object is traced twice and none is lost. A marker holding the
+only work — the pool empty, every other marker idle — sets it with a plain store instead, since
+nobody else can be marking until it hands work over. Work moves through a pool of segments: while
+another marker is idle and the pool is empty, a marker hands over half its list (at most 256) once
+the objects it holds times the objects it has traced since it last shared or took work reach 16,384,
+and an idle marker takes a whole segment — each a constant number of stores under a spin lock. So a
+marker that has just greyed a thousand children shares at once, a balanced tree shares every few
+hundred objects, and a list, where a marker holds two or three, every eight thousand or so. Marking is
+over when every marker inside is idle and the pool is empty, decided under that lock.
+
+**A heap with nothing to share** — a list of lists, `List[List[int]]`, where each object leads to
+the next — is marked by one marker at a time, and is a little slower with markers than without: the
+parallel path's own bookkeeping per object costs about a tenth, and the rare hand-overs a little
+more. Before 0.6.1 a marker handed over on almost every object there, and such a heap marked 3 to 14
+times slower with 2 to 8 markers.
 
 **What it costs**, from `bench/parallel` (`sysl build --release -O2 --lib ../.. .` there): a heap
 shaped like a server's — 4,096 connections of requests, each request a record, a string, a vector
@@ -806,6 +817,17 @@ The mark scales with markers once it is long enough to be worth waking them for:
 markers mark four times as fast. At 25 MB a mark of 3 ms is close to what it takes a parked thread to
 notice it is wanted, and on a loaded machine some helpers arrive after the end. What does not scale
 is the sweep, which is now most of a large collection.
+
+The same bench marks two more shapes, each about 100 MB: a list of 200,000 cells each holding a list
+of ten (2,200,001 objects), and a balanced binary tree 21 levels deep (2,097,152). Best of ten mark
+phases, all four builds run back to back in one job (load about 5 from other jobs):
+
+| markers | list of lists, 0.6.0 | list of lists | tree, 0.6.0 | tree |
+|---|---|---|---|---|
+| 1 | 7.0 ms | 7.0 ms | 8.1 ms | 8.2 ms |
+| 2 | 17.3 ms | 8.5 ms | 4.8 ms | 5.3 ms |
+| 4 | 50.5 ms | 8.8 ms | 2.9 ms | 3.1 ms |
+| 8 | 88.6 ms | 9.3 ms | 2.0 ms | 2.1 ms |
 
 On one thread the mark is the 0.5 mark: `bench/mark` built against 0.5.0 and against this measures
 the same (best of ten, three runs each: 4,000,001 shuffled objects 52.8–57.6 ms against 53.2–61.1 ms;

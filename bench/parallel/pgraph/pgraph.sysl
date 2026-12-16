@@ -208,11 +208,15 @@ private build_wide(conns: usize, per: usize)
             set(a, k, all[c * per + k])
         set(root, c, a)
 
+// For each marker count, and once more with two markers given but no thread to help, so that the
+// collecting thread marks alone on the parallel path: what that path costs before any sharing.
 private time_markers(rounds: int, objects: usize, stamped: bool)
     slots = [gc.marker(); 8]
-    for n in [1usize, 2, 4, 8]
+    for run in 0..<5
+        val n: usize = if run == 0 then 1 else if run == 1 then 2 else 1usize << usize(run - 1)
         gc.mark_in_parallel(&hp, &slots[0], n, &wake)
-        for k in 1..<n
+        val helpers = if run == 1 then 0 else n - 1
+        for _ in 0..<helpers
             pool.push(spawn(&helper, &hp).unwrap())
 
         var best: long = 0
