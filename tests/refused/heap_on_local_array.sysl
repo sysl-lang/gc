@@ -1,8 +1,8 @@
 // A heap over a local fixed array is refused at its first `alloc`: the borrow checker follows the
 // address that `heap` hands to the `Heap`, through the offset that aligns it, and `alloc` stores
 // headers through pointers computed from it, which the analysis cannot place and so counts as letting
-// it out. A heap local to a function is made over a `[]u8` instead (`var block: []u8 = [0u8; n]`),
-// whose storage is the view's own and is accepted -- see `grow_tests.sysl`.
+// it out. A heap local to a function is made over a `Buf[u8]` instead (`buf_filled(n, 0u8)`), whose
+// lifetime is the program's to keep, or over module storage -- see `grow_tests.sysl`.
 // error: outlive the call
 // error: a local of 'boot'
 import sh.sysl.gc

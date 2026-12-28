@@ -67,7 +67,7 @@ private hooked(block: []u8, page: usize) -> Heap
 
 private interior_case(page: usize)
     reset()
-    var block: []u8 = [0; MIB + page]
+    var block = fresh(MIB + page)
     var h = hooked(block, page)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -101,7 +101,7 @@ release_aligns_to_16k()
 release_aligns_off_boundary()
     reset()
     val page: usize = 16384
-    var block: []u8 = [0; MIB + page]
+    var block = fresh(MIB + page)
     var h = heap(&block[40], MIB, null)
     assert(release_pages(&h, &record, page))
 
@@ -122,7 +122,7 @@ release_aligns_off_boundary()
 
 private interior_of(bytes: usize) -> usize
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = hooked(block, 4096)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -142,7 +142,7 @@ release_threshold_interior()
 
 private top_of(bytes: usize) -> bool
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = hooked(block, 4096)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -166,7 +166,7 @@ release_threshold_top()
 @test("a released run's header and link survive, and the run is an ordinary free block")
 release_keeps_header()
     reset()
-    var block: []u8 = [0; MIB + 16384]
+    var block = fresh(MIB + 16384)
     var h = hooked(block, 16384)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -188,7 +188,7 @@ release_keeps_header()
 release_lowers_bump()
     reset()
     val page: usize = 16384
-    var block: []u8 = [0; MIB + page]
+    var block = fresh(MIB + page)
     var h = hooked(block, page)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -211,7 +211,7 @@ release_lowers_bump()
 @test("a whole heap freed lowers bump to zero")
 release_empties_heap()
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = hooked(block, 4096)
 
     for i in 0..<10
@@ -228,7 +228,7 @@ release_empties_heap()
 release_clamps_to_arena_end()
     reset()
     val page: usize = 4096
-    var block: []u8 = [0; MIB + 2 * page]
+    var block = fresh(MIB + 2 * page)
     var h = heap(paged(block, page), MIB + 5000, null)
     assert(release_pages(&h, &record, page))
 
@@ -246,7 +246,7 @@ release_clamps_to_arena_end()
 release_run_adjacent_to_bump()
     reset()
     val page: usize = 16384
-    var block: []u8 = [0; MIB + page]
+    var block = fresh(MIB + page)
     var h = hooked(block, page)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -280,7 +280,7 @@ release_run_adjacent_to_bump()
 @test("a released run is allocated from again, zeroed by alloc and writable to its end by alloc_raw")
 release_run_reallocates()
     reset()
-    var block: []u8 = [0; MIB + 16384]
+    var block = fresh(MIB + 16384)
     var h = hooked(block, 16384)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -312,7 +312,7 @@ release_run_reallocates()
 release_run_feeds_a_chunk()
     reset()
     val page: usize = 4096
-    var block: []u8 = [0; MIB + page]
+    var block = fresh(MIB + page)
     var h = hooked(block, page)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -340,7 +340,7 @@ release_run_feeds_a_chunk()
 release_never_twice()
     reset()
     val page: usize = 4096
-    var block: []u8 = [0; MIB + page]
+    var block = fresh(MIB + page)
     var h = hooked(block, page)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -379,7 +379,7 @@ release_never_twice()
 @test("with no hook a free run is never released and bump never falls")
 release_none_without_hook()
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = heap(paged(block, 4096), MIB, null)
 
     held[0] = alloc(&h, 100, &rel_kind)
@@ -429,8 +429,8 @@ private churn(h: *Heap)
 @test("a hook that never sees a run long enough changes nothing about the heap")
 release_hook_below_threshold_is_inert()
     reset()
-    var one: []u8 = [0; MIB + 4096]
-    var two: []u8 = [0; MIB + 4096]
+    var one = fresh(MIB + 4096)
+    var two = fresh(MIB + 4096)
     var plain = heap(paged(one, 4096), MIB, null)
     var hooked_heap = hooked(two, 4096)
 
@@ -447,7 +447,7 @@ release_hook_below_threshold_is_inert()
 @test("a page size that is not a power of two of at least 16 is refused, and the heap is unchanged")
 release_refuses_bad_pages()
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = heap(paged(block, 4096), MIB, null)
 
     for bad in [0usize, 1, 3, 8, 24, 4097, 12288]
@@ -465,7 +465,7 @@ release_refuses_bad_pages()
 @test("a null hook takes the hook away")
 release_null_removes_hook()
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = hooked(block, 4096)
     assert(release_pages(&h, null, 0), "null needs no page size")
 
@@ -480,7 +480,7 @@ release_null_removes_hook()
 @test("dispose with a hook gives the whole arena back and leaves it usable")
 release_on_dispose()
     reset()
-    var block: []u8 = [0; MIB + 4096]
+    var block = fresh(MIB + 4096)
     var h = hooked(block, 4096)
 
     held[0] = alloc(&h, 300000, &rel_kind)

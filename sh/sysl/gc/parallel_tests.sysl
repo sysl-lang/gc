@@ -383,16 +383,17 @@ par_extra_helpers()
     extra = 0
     detached = false
     assist(&ph)
-    var block: []u8 = [0u8; 65536]
+    var block = fresh(65536)
     var h = heap(&block[0], 65536, null)
     assist(&h)
     assert_eq(markers(&h), 1)
 
 @test("fewer than two markers, a null hook or null slots mark on one thread")
 par_off()
-    var block: []u8 = [0u8; 65536]
+    var block = fresh(65536)
     var h = heap(&block[0], 65536, null)
-    var slots: []Marker = [marker(); 4]
+    pslots = [marker(); 4]
+    val slots = pslots
     mark_in_parallel(&h, &slots[0], 1, &hook_threads)
     assert_eq(markers(&h), 1)
     mark_in_parallel(&h, &slots[0], 4, null)

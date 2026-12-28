@@ -58,7 +58,7 @@ import sysl.sync.{SpinLock, spin_hint, Relaxed, Acquire, SeqCst}
 
 // Grey everything this object references, by calling `mark` on each. Every object kind has one.
 // `mark` links the object into the heap's grey list, so what is read through the heap outlives the
-// call: the parameter is `@lets_out`. The same holds for `Ephemeron` and `Roots`.
+// call: the parameter is `@lets_out`. The same holds for `Weaker`, `Ephemeron` and `Roots`.
 type Tracer = *extern(*u8, @lets_out *Heap) -> unit
 
 // Release what this object owns outside the collected heap -- a `string`, a `Buf`, a file
@@ -75,7 +75,10 @@ type Finalizer = *extern(*u8, *Heap) -> unit
 //
 // This is what a `WeakRef` is: an object whose tracer does *not* mark its target, plus a `Weaker`
 // that nulls the target once marking has decided the target is dead.
-type Weaker = *extern(*u8, *Heap) -> unit
+//
+// `is_live` first links what `mark` has parked into the grey list, so this parameter is `@lets_out`
+// as a tracer's is.
+type Weaker = *extern(*u8, @lets_out *Heap) -> unit
 
 // Mark the values whose keys turned out to be live, and answer whether that marked anything new.
 //

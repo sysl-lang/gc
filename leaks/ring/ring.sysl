@@ -38,6 +38,10 @@ roots(h: *gc.Heap)
 var pool: []u8 = []
 var pool_at: usize = 0
 
+// The heap's first block. It lasts as long as the pool does, since a sweep links the free blocks of the
+// two together.
+var home: []u8 = []
+
 grow(h: *gc.Heap, least: usize) -> bool
     val n = if least > 8192 then least else 8192
     if pool_at + n > pool.len then return false
@@ -47,7 +51,7 @@ grow(h: *gc.Heap, least: usize) -> bool
 
 run(dropping: bool)
     pool = [0u8; 1048576]
-    var home: []u8 = [0u8; 4096]
+    home = [0u8; 4096]
     var h = gc.heap(&home[0], 4096, null)
     gc.grow_with(&h, &grow)
 
@@ -70,3 +74,4 @@ run(dropping: bool)
 
     gc.dispose(&h)
     pool = []
+    home = []

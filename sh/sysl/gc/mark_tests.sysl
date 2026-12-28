@@ -135,7 +135,7 @@ private collect_and_check(h: *Heap, nodes: []*u8, alive: *[]bool, note: string) 
 // A random graph: `n` nodes of up to five children each, chosen from every node -- self-loops,
 // cycles and shared children included -- and `r` random roots; then half the roots dropped.
 private random_graph(chunked: bool, n: usize, r: usize)
-    var block: []u8 = [0; 1048576 * 16]
+    var block = fresh(1048576 * 16)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), chunked)
     dead = [false; n]
@@ -184,7 +184,7 @@ mrk_tiny_graph()
 
 // A chain of `depth` nodes, each the only child of the one before.
 private chain(chunked: bool, depth: usize)
-    var block: []u8 = [0; 1048576 * 64]
+    var block = fresh(1048576 * 64)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), chunked)
     dead = [false; depth]
@@ -218,7 +218,7 @@ mrk_deep_chain_chunked()
 @test("a reachable cycle is traced once round, and an unreachable one dies whole")
 mrk_cycle()
     val n: usize = 10000
-    var block: []u8 = [0; 1048576 * 4]
+    var block = fresh(1048576 * 4)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), false)
     dead = [false; n]
@@ -242,7 +242,7 @@ mrk_cycle()
 mrk_wide_fan_out()
     val fan: usize = 100000
     val distinct: usize = 1000
-    var block: []u8 = [0; 1048576 * 4]
+    var block = fresh(1048576 * 4)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), false)
     dead = [false; distinct + 1]
@@ -269,7 +269,7 @@ mrk_wide_fan_out()
 @test("a root with one fewer, exactly as many and one more children than the ring holds keeps them all")
 mrk_ring_boundaries()
     for fan in [RING - 1, RING, RING + 1, 2 * RING, 2 * RING + 1]
-        var block: []u8 = [0; 65536]
+        var block = fresh(65536)
         var h = heap(&block[0], block.len, null)
         var m = Maker(&h, chunk(), false)
         dead = [false; fan + 1]
@@ -287,7 +287,7 @@ mrk_ring_boundaries()
 
 @test("marks made by hand before a collection keep their objects, however few wait in the ring")
 mrk_hand_marks_survive()
-    var block: []u8 = [0; 65536]
+    var block = fresh(65536)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), false)
     dead = [false; 8]
@@ -306,7 +306,7 @@ mrk_hand_marks_survive()
 
 @test("dispose empties the ring, so a mark parked before it keeps nothing allocated after it")
 mrk_dispose_empties_the_ring()
-    var block: []u8 = [0; 65536]
+    var block = fresh(65536)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), false)
     dead = [false; 4]
@@ -342,7 +342,7 @@ private var pair_kind: Kind = Kind(&trace_pair, null, null, &ephemeron_pair)
 
 @test("an ephemeron's own mark is seen by is_live inside the same hook")
 mrk_is_live_sees_a_parked_mark()
-    var block: []u8 = [0; 65536]
+    var block = fresh(65536)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), false)
     dead = [false; 4]
@@ -375,7 +375,7 @@ private var remark_pair_kind: Kind = Kind(&trace_pair, null, null, &ephemeron_re
 
 @test("a mark an ephemeron makes on a pass that answers false is settled before the sweep")
 mrk_ephemeron_false_pass_leaves_no_mark_parked()
-    var block: []u8 = [0; 65536]
+    var block = fresh(65536)
     var h = heap(&block[0], block.len, null)
     var m = Maker(&h, chunk(), false)
     dead = [false; 4]

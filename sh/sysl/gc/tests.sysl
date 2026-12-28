@@ -48,12 +48,13 @@ private trace_nothing(p: *u8, h: *Heap)
 
 private var finalized: int = 0
 
-// Which heap the last finalizer call was handed, so a test can tell it is the one being swept.
-private var finalized_on: *Heap = null
+// Which heap the last finalizer call was handed, so a test can tell it is the one being swept: where
+// it is, as a number, since a finalizer may not keep the heap itself.
+private var finalized_on: usize = 0
 
 private count_finalize(p: *u8, h: *Heap)
     finalized += 1
-    finalized_on = h
+    finalized_on = usize(h)
 
 private weaken_weakref(p: *u8, h: *Heap)
     var w: *WeakRef = ptr_cast(p)
@@ -147,7 +148,15 @@ private roots_ab(h: *Heap)
 private no_roots(h: *Heap)
     return
 
-private fresh(bytes: usize) -> []u8 = [0; bytes]
+// The storage of a test's heap. **It is module storage, because what the heap is linked to is**: the
+// roots, and the blocks a grow hook adds, whose free headers point into the first block after a sweep.
+// Over a view of the test's own those would point at freed bytes once the test returned.
+private var home_storage: []u8 = []
+
+// `bytes` zeroed bytes, which last until the next call and for as long as the answer is held.
+private[gc] fresh(bytes: usize) -> []u8
+    home_storage = [0; bytes]
+    home_storage
 
 // -- Reachability ------------------------------------------------------------------------------
 
@@ -2116,18 +2125,18 @@ finalizer_is_handed_its_own_heap()
     new_obj_of(&ha, 1, &counted_kind)
     new_obj_of(&hb, 2, &counted_kind)
 
-    finalized_on = null
+    finalized_on = 0
     collect(&ha, &no_roots)
-    assert(finalized_on == &ha, "the sweep of the first heap hands over the first")
+    assert(finalized_on == usize(&ha), "the sweep of the first heap hands over the first")
 
-    finalized_on = null
+    finalized_on = 0
     collect(&hb, &no_roots)
-    assert(finalized_on == &hb, "and of the second, the second")
+    assert(finalized_on == usize(&hb), "and of the second, the second")
 
     new_obj_of(&ha, 3, &counted_kind)
-    finalized_on = null
+    finalized_on = 0
     dispose(&ha)
-    assert(finalized_on == &ha, "dispose hands over the heap it is emptying")
+    assert(finalized_on == usize(&ha), "dispose hands over the heap it is emptying")
 
 @test("kind_of answers the kind each object was allocated with")
 kind_of_answers_the_allocation_kind()

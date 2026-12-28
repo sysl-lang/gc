@@ -57,7 +57,7 @@ private steady_take(h: *Heap, c: *Chunk, s: *Steady, size: usize) -> *u8
 // The high-water mark over what is live, after `steps` steps of the steady workload with live objects
 // of `low` to `low + 112` payload bytes and 256 bytes of garbage a step.
 private steady_ratio(steps: usize, low: usize) -> real
-    var block: []u8 = [0; 1048576 * 64]
+    var block = fresh(1048576 * 64)
     var h = heap(&block[0], block.len, null)
     var c = chunk()
     var s = Steady(0, 0, 0)

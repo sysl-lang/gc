@@ -49,6 +49,9 @@ var array_kind: gc.Kind = gc.Kind(&trace_array, null, &stamp_mark_end, null)
 
 private var root: *u8 = null
 
+// The heap's storage, which lasts as long as `root` points into it.
+private var block: []u8 = []
+
 roots(h: *gc.Heap)
     gc.mark(h, root)
 
@@ -65,7 +68,7 @@ private put(p: *u8, off: usize, v: *u8)
 // Builds the graph, collects once to free the garbage, then times `rounds` collections that mark the
 // same `4n + 1` objects and free nothing. Prints the counters and the time per marked object.
 run(n: usize, rounds: int, shuffle: bool)
-    var block: []u8 = [0; 1048576 * 1024]
+    block = [0; 1048576 * 1024]
     var h = gc.heap(&block[0], block.len, null)
     var c = gc.chunk()
 

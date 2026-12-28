@@ -1,0 +1,23 @@
+// A heap over a local view of an array is refused at its first `alloc`, from sysl 0.25.0: `alloc` hands
+// the heap to its `Grow` hook, whose parameter is `@lets_out`, and this hook does keep an address it
+// reads there. The array is gone when `boot` returns, and `kept` still points into it.
+// error: holds a raw pointer into an array literal
+// error: outlive the frame
+import sh.sysl.gc
+
+private noop(p: *u8, h: *gc.Heap)
+    return
+
+private var kind: gc.Kind = gc.Kind(&noop, null, null, null)
+
+static var kept: *u8 = null
+
+private keeps(h: *gc.Heap, least: usize) -> bool
+    kept = gc.context(h)
+    false
+
+boot() -> int
+    var block: []u8 = [255u8; 4096 + 16]
+    var h = gc.heap(&block[0], 4096, &block[4096])
+    gc.grow_with(&h, &keeps)
+    if gc.alloc(&h, 8, &kind) == null then 1 else 0

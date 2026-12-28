@@ -18,21 +18,28 @@ The third argument is the heap's context: the client's own state, which a hook r
 `gc.context(h)`. `null` is fine for a client that keeps none. A heap that must grow past its first
 block is given a hook that hands it more (see [Growing](#growing)).
 
-**A heap local to a function is made over a `[]u8`, not a fixed array:**
+**A heap local to a function is made over a `Buf[u8]`, not over an array or a `[]u8` of that function:**
 
 ```sysl
+import sysl.buf.buf_filled
+
 run_one(src: string) -> int
-    var block: []u8 = [0u8; 65536]
-    var h = gc.heap(&block[0], 65536, null)
+    var block = buf_filled(65536, 0u8)
+    var h = gc.heap(&block[0], block.len(), null)
     ...
 ```
 
-Over a local `[65536]u8` the first `gc.alloc(&h, …)` is refused — *'alloc' lets what it reads through
-its parameter 'h' outlive the call … holds the address of a field of 'block', a local of 'run_one'*.
-That is sysl's lifetime rule working as written, not a defect: `alloc` writes headers through
-addresses it computes from the block, which the analysis cannot place, so it counts them as letting
-the block out. A view's storage is its own rather than the frame's, and is accepted; module storage
-is too, which is what a board uses. One interpreter per test is one `[]u8` per test.
+Over a local `[65536]u8` the first `gc.alloc(&h, …)` is refused, and from sysl 0.25.0 so is one over a
+local `var block: []u8 = [0u8; 65536]`: *this value holds a raw pointer into an array literal and is
+passed to 'alloc', which holds on to it, so it would outlive the frame*. That is sysl's lifetime rule
+working as written. A heap hands itself to its hooks, and a `Grow` or `Roots` hook may keep what it reads
+there; and once a heap has blocks from elsewhere, a sweep links the free storage of all of them, so a
+module's block is left holding addresses in the function's.
+
+**Over a `Buf` the lifetime is yours to keep**, as it is for any raw pointer into one. The buffer must not
+grow while the heap is used, and nothing that points into it may be used after the function returns:
+not a root, not an object, and not a block added to the heap from longer-lived storage. Where any of
+those lasts longer, make the heap's storage last too. Module storage does, and is what a board uses.
 
 ## What a client writes
 
@@ -175,8 +182,10 @@ payload holding counted values.
 | `ephemeron` | between marking passes | mark the values whose keys turned out live |
 | `drop` | during the sweep that frees it, after `finalize` | let go of the payload's counted values (`drop_as[T]`) |
 
-Every hook is handed the payload and the heap: `trace`, `finalize`, `weaken` and `drop` as `(*u8,
-*Heap) -> unit`, `ephemeron` as `(*u8, *Heap) -> bool`. `drop` runs under `finalize`'s rules.
+Every hook is handed the payload and the heap: `trace` and `weaken` as `(*u8, @lets_out *Heap) -> unit`,
+`finalize` and `drop` as `(*u8, *Heap) -> unit`, `ephemeron` as `(*u8, @lets_out *Heap) -> bool`. The mark
+is there because `mark` and `is_live` link objects into the heap's own lists. `drop` runs under
+`finalize`'s rules.
 
 **`finalize` is handed the heap so that it can reach `context(h)`**, which is how a runtime's
 finalizer gives a handle back to the runtime without a global. That is all the heap is for there: a
